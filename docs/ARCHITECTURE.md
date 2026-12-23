@@ -60,12 +60,17 @@ The bridge turns those two models into a coroutine pair:
    `CoroutineMcpBridge` holds the HTTP `ServerResponse` objects open and yields
    `{ kind: "tool_calls", calls }`.
 3. The driver stores `suspendedCalls`, emits Pi `toolcall_*` events via
-   `StreamBlockEmitter`, and ends the stream with `stopReason: "toolUse"`.
+   `StreamBlockEmitter`, records the synced prefix (`syncedPrefix.recordTurn`),
+   and ends the stream with `stopReason: "toolUse"`.
 4. Pi runs its own tools and calls `streamSimple` again with trailing
    `toolResult` messages.
 5. `matchTrailingToolResults` matches every suspended `callId` regardless of
-   result ordering. On a full match, the driver resolves each held HTTP response
-   with the tool output and calls `bridge.waitForNextStep(signal)` again.
+   result ordering. On a full match and a still-synced prefix
+   (`syncedPrefix.isSynced(nonSystem)`), the driver resolves each held HTTP
+   response with the tool output and calls `bridge.waitForNextStep(signal)`
+   again; if the prefix diverged (for example, after mid-turn split-turn
+   compaction), the driver resets the warm subprocess and replays the compacted
+   transcript instead of resuming the stale child.
 6. When the child finishes the turn, the bridge yields `{ kind: "turn_done" }`
    and the driver records the synced prefix and ends the stream.
 

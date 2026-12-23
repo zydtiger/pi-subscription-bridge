@@ -725,12 +725,19 @@ export class ClaudeSubDriver {
 					options?.signal,
 				);
 
+				const nonSystem = transcript.messages.filter(
+					(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+				);
 				const expectedIds = this.session.suspendedCalls.map((c) => c.callId);
 				const matchedResults = matchTrailingToolResults(transcript.messages, expectedIds);
 
 				emitter.ensureStarted();
 
-				if (matchedResults && this.session.suspendedCalls.length > 0) {
+				if (
+					matchedResults &&
+					this.session.suspendedCalls.length > 0 &&
+					this.session.syncedPrefix.isSynced(nonSystem)
+				) {
 					this.session.resetStepFlags();
 					this.session.attachDeltaSink(emitter);
 					const toResume = this.session.suspendedCalls.splice(
@@ -756,9 +763,6 @@ export class ClaudeSubDriver {
 						);
 					}
 
-					const nonSystem = transcript.messages.filter(
-						(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
-					);
 					if (!this.session.syncedPrefix.isSynced(nonSystem)) {
 						await this.session.resetProcess();
 						bridge = await this.session.ensureStarted(
@@ -790,6 +794,7 @@ export class ClaudeSubDriver {
 					this.session.suspendedCalls = outcome.calls;
 					emitter.emitToolCalls(outcome.calls);
 					output.stopReason = "toolUse";
+					this.session.syncedPrefix.recordTurn(nonSystem, output);
 					stream.push({ type: "done", reason: "toolUse", message: output });
 					stream.end();
 					return;
@@ -815,10 +820,7 @@ export class ClaudeSubDriver {
 
 				output.stopReason = outcome.stopReason ?? "stop";
 
-				const nonSystemBefore = transcript.messages.filter(
-					(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
-				);
-				this.session.syncedPrefix.recordTurn(nonSystemBefore, output);
+				this.session.syncedPrefix.recordTurn(nonSystem, output);
 
 				stream.push({ type: "done", reason: output.stopReason, message: output });
 				stream.end();

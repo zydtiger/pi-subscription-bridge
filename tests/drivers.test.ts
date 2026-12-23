@@ -1319,6 +1319,252 @@ rl.on("line", () => {
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("AgySubDriver resets warm subprocess instead of resuming suspendedCalls after mid-turn split-turn compaction", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-split-compact-test-"));
+		const spawnLog = path.join(tmpRoot, "spawns.jsonl");
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ event: "spawn" }) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+let mcpUrl = "";
+rl.on("line", async (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		mcpUrl = msg.params?.mcpServers?.[0]?.url || "";
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-split" } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		const promptText = msg.params?.prompt?.[0]?.text || "";
+		fs.appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ event: "prompt", text: promptText }) + "\\n");
+		if (promptText.includes("<core_context_sync>")) {
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "compacted-ok" } } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } },
+			}));
+			return;
+		}
+		// Initial turn invokes an MCP tool call and waits for its HTTP response.
+		try {
+			const res = await fetch(mcpUrl, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "read", arguments: { path: "README.md" } },
+				}),
+			});
+			const payload = await res.json();
+			const toolText = payload?.result?.content?.[0]?.text || "";
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "resumed:" + toolText } } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 30 } },
+			}));
+		} catch {
+			// Expected when aborted by resetProcess()
+		}
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const model = { id: "gemini-4-neon", api: "antigravity-acp", provider: "antigravity" } as any;
+			const userMsg = { role: "user", content: "read README.md" };
+			const step1Events = await collectStreamEvents(
+				driver.streamSimple(model, { messages: [userMsg] } as any),
+			);
+			const step1Done = step1Events.find((e) => e.type === "done");
+			assert.ok(step1Done, "expected toolUse done event");
+			assert.equal(step1Done.reason, "toolUse");
+			const toolCall = step1Done.message.content.find((b: any) => b.type === "toolCall");
+			assert.ok(toolCall, "expected toolCall block");
+
+			// Simulate mid-turn split-turn compaction: original user message replaced by summary,
+			// while trailing toolUse + matching toolResult remain intact.
+			const compactedUser = { role: "user", content: "[Compaction summary of earlier turn]" };
+			const toolResult = {
+				role: "toolResult",
+				toolCallId: toolCall.id,
+				toolName: "read",
+				content: [{ type: "text", text: "file contents" }],
+				isError: false,
+			};
+			const step2Events = await collectStreamEvents(
+				driver.streamSimple(
+					model,
+					{ messages: [compactedUser, step1Done.message, toolResult] } as any,
+				),
+			);
+			const step2Done = step2Events.find((e) => e.type === "done");
+			assert.ok(step2Done, "expected compacted turn_done event");
+			assert.equal(step2Done.reason, "stop");
+			assert.equal(step2Done.message.content[0]?.text, "compacted-ok");
+
+			const logEntries = fs
+				.readFileSync(spawnLog, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			assert.equal(
+				logEntries.filter((e) => e.event === "spawn").length,
+				2,
+				"split-turn compaction must respawn agy subprocess",
+			);
+			const prompts = logEntries.filter((e) => e.event === "prompt");
+			assert.equal(prompts.length, 2);
+			assert.match(prompts[1].text, /<core_context_sync>/);
+			assert.match(prompts[1].text, /Compaction summary of earlier turn/);
+			assert.match(prompts[1].text, /Continue from the latest tool result above/);
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("ClaudeSubDriver resets warm subprocess instead of resuming suspendedCalls after mid-turn split-turn compaction", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-split-compact-test-"));
+		const spawnLog = path.join(tmpRoot, "spawns.jsonl");
+		const fakeClaude = path.join(tmpRoot, "fake-claude.mjs");
+		fs.writeFileSync(
+			fakeClaude,
+			`import fs from "node:fs";
+import readline from "node:readline";
+fs.appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ event: "spawn" }) + "\\n");
+const argv = process.argv.slice(2);
+const mcpIdx = argv.indexOf("--mcp-config");
+const mcpUrl = mcpIdx >= 0 ? JSON.parse(argv[mcpIdx + 1])?.mcpServers?.core?.url || "" : "";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+	const frame = JSON.parse(line);
+	const promptText = String(frame?.message?.content ?? "");
+	fs.appendFileSync(${JSON.stringify(spawnLog)}, JSON.stringify({ event: "prompt", text: promptText }) + "\\n");
+	if (promptText.includes("<core_context_sync>")) {
+		console.log(JSON.stringify({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			stop_reason: "end_turn",
+			result: "compacted-ok",
+			usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+		}));
+		return;
+	}
+	try {
+		const res = await fetch(mcpUrl, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "read", arguments: { path: "README.md" } },
+			}),
+		});
+		const payload = await res.json();
+		const toolText = payload?.result?.content?.[0]?.text || "";
+		console.log(JSON.stringify({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			stop_reason: "end_turn",
+			result: "resumed:" + toolText,
+			usage: { input_tokens: 200, output_tokens: 30, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+		}));
+	} catch {
+		// Expected when aborted by resetProcess()
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevClaude = process.env.PI_CLAUDE_SUB_BIN;
+		delete process.env.PI_CLAUDE_SUB_BIN;
+		const driver = new ClaudeSubDriver(fakeClaude);
+		try {
+			const model = {
+				id: "claude-sonnet-4-6",
+				api: "claude-code-stream-json",
+				provider: "claude-code",
+			} as any;
+			const userMsg = { role: "user", content: "read README.md" };
+			const step1Events = await collectStreamEvents(
+				driver.streamSimple(model, { messages: [userMsg] } as any),
+			);
+			const step1Done = step1Events.find((e) => e.type === "done");
+			assert.ok(step1Done, "expected toolUse done event");
+			assert.equal(step1Done.reason, "toolUse");
+			const toolCall = step1Done.message.content.find((b: any) => b.type === "toolCall");
+			assert.ok(toolCall, "expected toolCall block");
+
+			// Simulate mid-turn split-turn compaction with trailing matching toolResult
+			const compactedUser = { role: "user", content: "[Compaction summary of earlier turn]" };
+			const toolResult = {
+				role: "toolResult",
+				toolCallId: toolCall.id,
+				toolName: "read",
+				content: [{ type: "text", text: "file contents" }],
+				isError: false,
+			};
+			const step2Events = await collectStreamEvents(
+				driver.streamSimple(
+					model,
+					{ messages: [compactedUser, step1Done.message, toolResult] } as any,
+				),
+			);
+			const step2Done = step2Events.find((e) => e.type === "done");
+			assert.ok(step2Done, "expected compacted turn_done event");
+			assert.equal(step2Done.reason, "stop");
+			assert.equal(step2Done.message.content[0]?.text, "compacted-ok");
+
+			const logEntries = fs
+				.readFileSync(spawnLog, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			assert.equal(
+				logEntries.filter((e) => e.event === "spawn").length,
+				2,
+				"split-turn compaction must respawn claude subprocess",
+			);
+			const prompts = logEntries.filter((e) => e.event === "prompt");
+			assert.equal(prompts.length, 2);
+			assert.match(prompts[1].text, /<core_context_sync>/);
+			assert.match(prompts[1].text, /Compaction summary of earlier turn/);
+			assert.match(prompts[1].text, /Continue from the latest tool result above/);
+		} finally {
+			await driver.dispose();
+			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("native web tool routing", () => {
