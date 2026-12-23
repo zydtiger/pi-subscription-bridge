@@ -60,6 +60,11 @@ export type AcpPermissionOutcome =
 	| { outcome: "selected"; optionId: string }
 	| { outcome: "cancelled" };
 
+function toNonNegativeFinite(value: unknown): number {
+	const num = Number(value ?? 0);
+	return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
 function computeToolsSignature(tools: Tool[]): string {
 	return JSON.stringify(
 		tools.map((t) => ({
@@ -375,6 +380,7 @@ class AgyAcpWarmSession {
 	private onActiveProcessError: ((message: string, clearProc: boolean) => void) | null = null;
 	private deltaSink: LiveDeltaSink | null = null;
 	private bufferedDeltas: Array<{ kind: "thinking" | "text"; delta: string }> = [];
+	private lastContextUsed: number | null = null;
 
 	private readonly defaultAgyBin: string;
 
@@ -678,6 +684,11 @@ class AgyAcpWarmSession {
 					this.pushDelta("text", String(upd.content.text ?? ""));
 				} else if (kind === "agent_thought_chunk" && upd?.content?.type === "text") {
 					this.pushDelta("thinking", String(upd.content.text ?? ""));
+				} else if (kind === "usage_update") {
+					const used = Number(upd?.used);
+					if (Number.isFinite(used) && used > 0) {
+						this.lastContextUsed = used;
+					}
 				}
 			}
 			return;
@@ -733,6 +744,7 @@ class AgyAcpWarmSession {
 
 	startPromptTurn(promptText: string): void {
 		this.clearDeltaBuffer();
+		this.lastContextUsed = null;
 		const gen = this.sessionGeneration;
 
 		this.sendRpc("session/prompt", {
@@ -742,16 +754,37 @@ class AgyAcpWarmSession {
 			.then((res) => {
 				if (this.sessionGeneration !== gen) return;
 				const u = res?.usage ?? {};
+				const promptUsage = {
+					input: toNonNegativeFinite(u.inputTokens),
+					// ACP `outputTokens` already includes `thoughtTokens` (totalTokens = inputTokens + outputTokens).
+					output: toNonNegativeFinite(u.outputTokens),
+					cacheRead: toNonNegativeFinite(u.cachedReadTokens),
+					cacheWrite: toNonNegativeFinite(u.cachedWriteTokens),
+				};
+				const promptTotal =
+					promptUsage.input +
+					promptUsage.output +
+					promptUsage.cacheRead +
+					promptUsage.cacheWrite;
+				// `session/prompt` returns turn-cumulative usage across all tool steps,
+				// whereas `session/update` `usage_update.used` reports single-step
+				// context occupancy. Keep `promptUsage` when single-step (or when
+				// `usage_update` is absent), and use `lastContextUsed` on multi-step turns.
+				const lastUsed = this.lastContextUsed;
+				this.lastContextUsed = null;
+				const usage =
+					lastUsed !== null && (promptTotal === 0 || promptTotal > lastUsed)
+						? {
+								input: lastUsed,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+							}
+						: promptUsage;
 				this.bridge.deliverOutcome({
 					kind: "turn_done",
 					stopReason: res?.stopReason === "max_tokens" ? "length" : "stop",
-					usage: {
-						input: Number(u.inputTokens ?? 0),
-						// ACP `outputTokens` already includes `thoughtTokens` (totalTokens = inputTokens + outputTokens).
-						output: Number(u.outputTokens ?? 0),
-						cacheRead: Number(u.cachedReadTokens ?? 0),
-						cacheWrite: Number(u.cachedWriteTokens ?? 0),
-					},
+					usage,
 				});
 			})
 			.catch((err) => {
@@ -805,6 +838,7 @@ class AgyAcpWarmSession {
 		this.currentHostContext = "";
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
+		this.lastContextUsed = null;
 		this.clearDeltaBuffer();
 
 		if (this.proc) {
@@ -839,6 +873,7 @@ class AgyAcpWarmSession {
 		this.currentHostContext = "";
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
+		this.lastContextUsed = null;
 		this.clearDeltaBuffer();
 
 		if (this.proc) {

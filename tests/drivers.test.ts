@@ -982,6 +982,343 @@ rl.on("line", (line) => {
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("AgySubDriver uses usage_update.used instead of turn-cumulative session/prompt usage on multi-step turns", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-usage-update-test-"));
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+let turn = 0;
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-usage-upd" } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		turn += 1;
+		if (turn === 1) {
+			// Multi-step turn: usage_update progresses per step, while final result.usage is cumulative.
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "usage_update", used: 0, size: 1048576 } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "usage_update", used: 10046, size: 1048576 } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "usage_update", used: 10193, size: 1048576 } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "multi" } } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: {
+					stopReason: "end_turn",
+					usage: {
+						inputTokens: 14439,
+						outputTokens: 228,
+						cachedReadTokens: 15713,
+						cachedWriteTokens: 0,
+						thoughtTokens: 140,
+						totalTokens: 30380,
+					},
+				},
+			}));
+		} else {
+			// Single-step turn: promptTotal === usage_update.used, so detailed breakdown is preserved.
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "usage_update", used: 11870, size: 1048576 } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "single" } } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: {
+					stopReason: "end_turn",
+					usage: {
+						inputTokens: 9800,
+						outputTokens: 870,
+						cachedReadTokens: 1200,
+						cachedWriteTokens: 0,
+						totalTokens: 11870,
+					},
+				},
+			}));
+		}
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const model = { id: "gemini-4-neon", api: "antigravity-acp", provider: "antigravity" } as any;
+			const firstEvents = await collectStreamEvents(
+				driver.streamSimple(model, { messages: [{ role: "user", content: "turn 1" }] } as any),
+			);
+			const firstDone = firstEvents.find((e) => e.type === "done");
+			assert.ok(firstDone, "expected first done event");
+			assert.equal(firstDone.message.usage.input, 10193);
+			assert.equal(firstDone.message.usage.output, 0);
+			assert.equal(firstDone.message.usage.cacheRead, 0);
+			assert.equal(firstDone.message.usage.totalTokens, 10193);
+
+			const secondEvents = await collectStreamEvents(
+				driver.streamSimple(
+					model,
+					{
+						messages: [
+							{ role: "user", content: "turn 1" },
+							firstDone.message,
+							{ role: "user", content: "turn 2" },
+						],
+					} as any,
+				),
+			);
+			const secondDone = secondEvents.find((e) => e.type === "done");
+			assert.ok(secondDone, "expected second done event");
+			assert.equal(secondDone.message.usage.input, 9800);
+			assert.equal(secondDone.message.usage.output, 870);
+			assert.equal(secondDone.message.usage.cacheRead, 1200);
+			assert.equal(secondDone.message.usage.totalTokens, 11870);
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("AgySubDriver sanitizes non-finite session/prompt usage fields and falls back to usage_update.used", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-nan-usage-test-"));
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-nan" } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { update: { sessionUpdate: "usage_update", used: 8420, size: 1048576 } },
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			id: msg.id,
+			result: {
+				stopReason: "end_turn",
+				usage: {
+					inputTokens: "not-a-number",
+					outputTokens: -5,
+					cachedReadTokens: null,
+					cachedWriteTokens: "NaN",
+				},
+			},
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const events = await collectStreamEvents(
+				driver.streamSimple(
+					{ id: "gemini-4-neon", api: "antigravity-acp", provider: "antigravity" } as any,
+					{ messages: [{ role: "user", content: "hi" }] } as any,
+				),
+			);
+			const doneEvt = events.find((e) => e.type === "done");
+			assert.ok(doneEvt, "expected done event");
+			assert.equal(doneEvt.message.usage.input, 8420);
+			assert.equal(doneEvt.message.usage.output, 0);
+			assert.equal(doneEvt.message.usage.cacheRead, 0);
+			assert.equal(doneEvt.message.usage.cacheWrite, 0);
+			assert.equal(doneEvt.message.usage.totalTokens, 8420);
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("ClaudeSubDriver prefers latest assistant step usage over turn-cumulative result.usage", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-usage-test-"));
+		const fakeClaude = path.join(tmpRoot, "fake-claude.mjs");
+		fs.writeFileSync(
+			fakeClaude,
+			`import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+let turn = 0;
+rl.on("line", () => {
+	turn += 1;
+	if (turn === 1) {
+		// Step 1 assistant usage
+		console.log(JSON.stringify({
+			type: "assistant",
+			message: {
+				id: "msg_1",
+				stop_reason: "tool_use",
+				usage: {
+					input_tokens: 1000,
+					output_tokens: 200,
+					cache_read_input_tokens: 15000,
+					cache_creation_input_tokens: 500,
+				},
+				content: [{ type: "text", text: "step1" }],
+			},
+		}));
+		// Step 2 final assistant usage (single-step context occupancy)
+		console.log(JSON.stringify({
+			type: "assistant",
+			message: {
+				id: "msg_2",
+				stop_reason: "end_turn",
+				usage: {
+					input_tokens: 1200,
+					output_tokens: 300,
+					cache_read_input_tokens: 16500,
+					cache_creation_input_tokens: 0,
+				},
+				content: [{ type: "text", text: "done" }],
+			},
+		}));
+		// Subagent/internal tool assistant frame (must not overwrite top-level usage)
+		console.log(JSON.stringify({
+			type: "assistant",
+			parent_tool_use_id: "toolu_webfetch_1",
+			message: {
+				id: "msg_sub_1",
+				stop_reason: "end_turn",
+				usage: {
+					input_tokens: 50,
+					output_tokens: 10,
+					cache_read_input_tokens: 0,
+					cache_creation_input_tokens: 0,
+				},
+				content: [{ type: "text", text: "subagent summary" }],
+			},
+		}));
+		// Cumulative result.usage across both steps
+		console.log(JSON.stringify({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			stop_reason: "end_turn",
+			result: "done",
+			usage: {
+				input_tokens: 2200,
+				output_tokens: 500,
+				cache_read_input_tokens: 31500,
+				cache_creation_input_tokens: 500,
+			},
+		}));
+	} else {
+		// No assistant usage emitted -> falls back to result.usage
+		console.log(JSON.stringify({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			stop_reason: "end_turn",
+			result: "fallback",
+			usage: {
+				input_tokens: 400,
+				output_tokens: 50,
+				cache_read_input_tokens: 800,
+				cache_creation_input_tokens: 100,
+			},
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevClaude = process.env.PI_CLAUDE_SUB_BIN;
+		delete process.env.PI_CLAUDE_SUB_BIN;
+		const driver = new ClaudeSubDriver(fakeClaude);
+		try {
+			const model = {
+				id: "claude-sonnet-4-6",
+				api: "claude-code-stream-json",
+				provider: "claude-code",
+			} as any;
+			const firstEvents = await collectStreamEvents(
+				driver.streamSimple(model, { messages: [{ role: "user", content: "turn 1" }] } as any),
+			);
+			const firstDone = firstEvents.find((e) => e.type === "done");
+			assert.ok(firstDone, "expected first done event");
+			assert.equal(firstDone.message.usage.input, 1200);
+			assert.equal(firstDone.message.usage.output, 300);
+			assert.equal(firstDone.message.usage.cacheRead, 16500);
+			assert.equal(firstDone.message.usage.cacheWrite, 0);
+			assert.equal(firstDone.message.usage.totalTokens, 18000);
+
+			const secondEvents = await collectStreamEvents(
+				driver.streamSimple(
+					model,
+					{
+						messages: [
+							{ role: "user", content: "turn 1" },
+							firstDone.message,
+							{ role: "user", content: "turn 2" },
+						],
+					} as any,
+				),
+			);
+			const secondDone = secondEvents.find((e) => e.type === "done");
+			assert.ok(secondDone, "expected second done event");
+			assert.equal(secondDone.message.usage.input, 400);
+			assert.equal(secondDone.message.usage.output, 50);
+			assert.equal(secondDone.message.usage.cacheRead, 800);
+			assert.equal(secondDone.message.usage.cacheWrite, 100);
+			assert.equal(secondDone.message.usage.totalTokens, 1350);
+		} finally {
+			await driver.dispose();
+			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("native web tool routing", () => {

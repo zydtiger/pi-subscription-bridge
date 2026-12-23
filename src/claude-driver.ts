@@ -50,6 +50,11 @@ export function filterClaudeCoreTools(tools: Tool[]): Tool[] {
 	return tools.filter((t) => !CLAUDE_SUPPRESSED_CORE_TOOLS.has(t.name));
 }
 
+function toNonNegativeFinite(value: unknown): number {
+	const num = Number(value ?? 0);
+	return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
 function isCoreMcpToolUseName(name: unknown): boolean {
 	return typeof name === "string" && name.startsWith("mcp__core__");
 }
@@ -258,7 +263,12 @@ class ClaudeWarmSession {
 	private currentAssistantMessageId = "";
 	private seenToolUseIds = new Set<string>();
 	private anonymousToolUseCount = 0;
-	private lastUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	private lastStepUsage: {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+	} | null = null;
 
 	private readonly defaultClaudeBin: string;
 
@@ -470,13 +480,20 @@ class ClaudeWarmSession {
 
 		if (evt.type === "assistant" && evt.message) {
 			const msg = evt.message;
-			if (msg.usage) {
-				this.lastUsage = {
-					input: Number(msg.usage.input_tokens ?? 0),
-					output: Number(msg.usage.output_tokens ?? 0),
-					cacheRead: Number(msg.usage.cache_read_input_tokens ?? 0),
-					cacheWrite: Number(msg.usage.cache_creation_input_tokens ?? 0),
+			const isSubagentFrame =
+				evt.parent_tool_use_id !== undefined && evt.parent_tool_use_id !== null;
+			if (msg.usage && !isSubagentFrame) {
+				const stepUsage = {
+					input: toNonNegativeFinite(msg.usage.input_tokens),
+					output: toNonNegativeFinite(msg.usage.output_tokens),
+					cacheRead: toNonNegativeFinite(msg.usage.cache_read_input_tokens),
+					cacheWrite: toNonNegativeFinite(msg.usage.cache_creation_input_tokens),
 				};
+				if (
+					stepUsage.input + stepUsage.output + stepUsage.cacheRead + stepUsage.cacheWrite > 0
+				) {
+					this.lastStepUsage = stepUsage;
+				}
 			}
 			if (typeof msg.id === "string" && msg.id && msg.id !== this.currentAssistantMessageId) {
 				this.currentAssistantMessageId = msg.id;
@@ -523,14 +540,21 @@ class ClaudeWarmSession {
 			this.currentAssistantMessageId = "";
 			this.seenToolUseIds.clear();
 			this.anonymousToolUseCount = 0;
-			const usage = evt.usage
-				? {
-						input: Number(evt.usage.input_tokens ?? this.lastUsage.input),
-						output: Number(evt.usage.output_tokens ?? this.lastUsage.output),
-						cacheRead: Number(evt.usage.cache_read_input_tokens ?? this.lastUsage.cacheRead),
-						cacheWrite: Number(evt.usage.cache_creation_input_tokens ?? this.lastUsage.cacheWrite),
-					}
-				: this.lastUsage;
+			// `result.usage` is turn-cumulative across all tool steps, whereas
+			// `assistant` frames carry single-step request usage. Prefer the latest
+			// non-zero `assistant` step usage so Pi tracks current context occupancy.
+			const stepUsage = this.lastStepUsage;
+			this.lastStepUsage = null;
+			const usage = stepUsage
+				? stepUsage
+				: evt.usage
+					? {
+							input: toNonNegativeFinite(evt.usage.input_tokens),
+							output: toNonNegativeFinite(evt.usage.output_tokens),
+							cacheRead: toNonNegativeFinite(evt.usage.cache_read_input_tokens),
+							cacheWrite: toNonNegativeFinite(evt.usage.cache_creation_input_tokens),
+						}
+					: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 			if (evt.is_error) {
 				this.bridge.deliverOutcome({
@@ -566,6 +590,7 @@ class ClaudeWarmSession {
 			throw new Error("Claude warm process stdin is not writable");
 		}
 		this.resetStepFlags();
+		this.lastStepUsage = null;
 		const frame = JSON.stringify({
 			type: "user",
 			message: {
@@ -596,6 +621,7 @@ class ClaudeWarmSession {
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
 		this.resetStepFlags();
+		this.lastStepUsage = null;
 		if (this.proc) {
 			const p = this.proc;
 			this.proc = null;
@@ -625,6 +651,7 @@ class ClaudeWarmSession {
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
 		this.resetStepFlags();
+		this.lastStepUsage = null;
 		if (this.proc) {
 			const p = this.proc;
 			this.proc = null;

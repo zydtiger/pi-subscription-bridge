@@ -69,10 +69,15 @@ Incoming `session/request_permission` callbacks from `agy` are decided strictly:
 ### Streaming and usage
 
 - `session/update` notifications with `agent_thought_chunk` and
-  `agent_message_chunk` feed thinking and text deltas.
+  `agent_message_chunk` feed thinking and text deltas, and `usage_update`
+  records the latest positive single-step context occupancy (`used`).
 - `session/prompt` resolution delivers `turn_done`. ACP's `outputTokens`
   already includes `thoughtTokens`, so `output` uses `usage.outputTokens`
-  directly without adding `thoughtTokens`.
+  directly without adding `thoughtTokens`. Because `session/prompt` returns
+  turn-cumulative usage across all tool steps, `turn_done` keeps the detailed
+  `session/prompt` breakdown only for single-step turns (or when `usage_update`
+  is absent) and reports `lastContextUsed` when `session/prompt` totals exceed
+  `usage_update.used`.
 
 ## Claude Code stream-JSON (`src/claude-driver.ts`)
 
@@ -124,6 +129,9 @@ and normalizes `response.response.models` via `normalizeClaudeCatalog`:
   `WebSearch`/`WebFetch` tool uses). Once `stop_reason !== null`, the total
   count is passed to `bridge.setExpectedToolBatchSize(totalToolUses)` for
   immediate batch flush.
-- `result` frames deliver `turn_done` (or `error` when `is_error` is true) with
-  token usage (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
-  `cache_creation_input_tokens`).
+- `result` frames deliver `turn_done` (or `error` when `is_error` is true).
+  Because `result.usage` is turn-cumulative across tool steps, `turn_done`
+  prefers the latest non-zero top-level (`parent_tool_use_id == null`)
+  per-step `assistant.message.usage` so Pi tracks single-step context
+  occupancy without sub-call contamination, falling back to `result.usage`
+  only when no top-level `assistant` usage was emitted.
