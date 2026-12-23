@@ -318,7 +318,7 @@ class AgyAcpWarmSession {
 			{
 				protocolVersion: 1,
 				clientCapabilities: {},
-				clientInfo: { name: "pi-core-agy-bridge", version: "0.1.0" },
+				clientInfo: { name: "pi-core-agy-bridge", version: "0.1.1" },
 			},
 			{ signal, timeoutMs: this.handshakeTimeoutMs },
 		);
