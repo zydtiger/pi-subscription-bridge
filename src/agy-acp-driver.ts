@@ -45,6 +45,12 @@ const FOUR_TIER_MODELS = new Set([
 	"gemini-helium",
 ]);
 
+const AGY_SUPPRESSED_CORE_TOOLS = new Set(["web_search"]);
+
+export function filterAgyCoreTools(tools: Tool[]): Tool[] {
+	return tools.filter((t) => !AGY_SUPPRESSED_CORE_TOOLS.has(t.name));
+}
+
 export type AcpPermissionOutcome =
 	| { outcome: "selected"; optionId: string }
 	| { outcome: "cancelled" };
@@ -91,9 +97,10 @@ export function decideAcpPermission(params: Record<string, any>): AcpPermissionO
 		: [];
 
 	const isCoreMcp = toolName === "call_mcp_tool" && serverName === "core";
+	const isNativeSearch = toolName === "search_web";
 	const isCoreSchemaRead =
 		toolName === "read_file" && isPermittedCoreMcpSchemaRead(args.Path ?? args.path);
-	const permitted = isCoreMcp || isCoreSchemaRead;
+	const permitted = isCoreMcp || isNativeSearch || isCoreSchemaRead;
 
 	const findOption = (keyword: string) =>
 		options.find(
@@ -199,12 +206,13 @@ class AgyAcpWarmSession {
 		if (signal?.aborted) {
 			throw new Error("Request was aborted");
 		}
-		this.bridge.setTools(tools);
+		const bridgedTools = filterAgyCoreTools(tools);
+		this.bridge.setTools(bridgedTools);
 		const mcpUrl = await this.bridge.start();
 		if (signal?.aborted) {
 			throw new Error("Request was aborted");
 		}
-		const toolsSignature = computeToolsSignature(tools);
+		const toolsSignature = computeToolsSignature(bridgedTools);
 
 		if (
 			this.proc &&
@@ -316,7 +324,7 @@ class AgyAcpWarmSession {
 		);
 
 		const hostCwd = process.cwd();
-		const toolSummaries = tools
+		const toolSummaries = bridgedTools
 			.map((t) => {
 				const props = Object.keys(((t.parameters as any)?.properties ?? {}) as object);
 				const req = new Set<string>(
@@ -330,8 +338,9 @@ class AgyAcpWarmSession {
 		const routingDirective = [
 			"CRITICAL CORE HARNESS ROUTING RULES:",
 			`1. Your real workspace directory is \`${hostCwd}\`, managed exclusively by the Pi Core Harness.`,
-			"2. Built-in workspace tools (`run_command`, `edit_file`, `write_file`) are FORBIDDEN; only reading `<appDataDir>/mcp/core/*.json` schema files with `read_file` is permitted if needed.",
-			"3. For EVERY workspace action (including loading `SKILL.md` files listed in `<skills>`), call `call_mcp_tool` with `ServerName: \"core\"` using these Pi Core tool signatures:",
+			"2. Built-in workspace tools (`run_command`, `edit_file`, `write_file`) are FORBIDDEN; only built-in `search_web` and reading `<appDataDir>/mcp/core/*.json` schema files with `read_file` are permitted.",
+			"3. Use your built-in `search_web` tool for web searches.",
+			"4. For EVERY workspace or other host action (including loading `SKILL.md` files listed in `<skills>`), call `call_mcp_tool` with `ServerName: \"core\"` using these Pi Core tool signatures:",
 			toolSummaries,
 			hostContext ? `\n${hostContext}` : "",
 		].join("\n");

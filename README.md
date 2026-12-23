@@ -9,9 +9,10 @@ keeping all tool execution, permissions, and transcript state inside Pi.
 Each driver keeps a warm CLI subprocess alive across turns and bridges tool
 calls over a loopback HTTP Streamable MCP server:
 
-1. Built-in tools inside the child CLI are disabled or rejected by permission
-   policy, and Pi's active tool catalog is exposed via a per-session localhost
-   MCP endpoint.
+1. Built-in workspace tools inside the child CLI are disabled or rejected by
+   permission policy, while each CLI keeps its native web lookup tools
+   (`search_web` in `agy`, `WebSearch`/`WebFetch` in `claude`). Pi's remaining
+   active tool catalog is exposed via a per-session localhost MCP endpoint.
 2. When the model calls a tool, the bridge suspends the HTTP `tools/call`
    request and yields a native Pi `toolCall` block.
 3. Pi executes its own tools and hooks, then passes the `toolResult` messages

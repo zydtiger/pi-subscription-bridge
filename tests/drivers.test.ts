@@ -83,8 +83,10 @@ registerHooks({
 	},
 });
 
-const { ClaudeSubDriver, resolveClaudeEffort } = await import("../src/claude-driver.ts");
-const { AgySubDriver, decideAcpPermission, resolveAgyModelId } = await import(
+const { ClaudeSubDriver, filterClaudeCoreTools, resolveClaudeEffort } = await import(
+	"../src/claude-driver.ts"
+);
+const { AgySubDriver, decideAcpPermission, filterAgyCoreTools, resolveAgyModelId } = await import(
 	"../src/agy-acp-driver.ts"
 );
 const { default: registerExtension, findOnPath } = await import("../src/index.ts");
@@ -183,15 +185,24 @@ describe("decideAcpPermission", () => {
 		{ optionId: "reject_once", kind: "reject_once" },
 	];
 
-	it("allows call_mcp_tool with ServerName core", () => {
-		const res = decideAcpPermission({
+	it("allows call_mcp_tool with ServerName core and built-in search_web", () => {
+		const coreRes = decideAcpPermission({
 			toolCall: {
 				name: "call_mcp_tool",
 				args: { ServerName: "core", ToolName: "bash", Arguments: {} },
 			},
 			options: standardOptions,
 		});
-		assert.deepEqual(res, { outcome: "selected", optionId: "allow_once" });
+		assert.deepEqual(coreRes, { outcome: "selected", optionId: "allow_once" });
+
+		const searchRes = decideAcpPermission({
+			toolCall: {
+				name: "search_web",
+				args: { query: "DeepSeek API pricing" },
+			},
+			options: standardOptions,
+		});
+		assert.deepEqual(searchRes, { outcome: "selected", optionId: "allow_once" });
 	});
 
 	it("rejects call_mcp_tool for non-core servers and forbidden workspace tools", () => {
@@ -715,14 +726,34 @@ rl.on("line", () => {
 			assert.deepEqual(thinking, ["plan", "plan2"]);
 			assert.deepEqual(text, ["answer", "answer2"]);
 
-			// Multi-block tool_use across separate assistant frames for the same message.id
+			// Native Claude web tools must not pollute expectedBatchSize for core MCP calls
 			session.handleStdoutLine(
 				JSON.stringify({
 					type: "assistant",
 					message: {
 						id: "msg_2",
+						stop_reason: "tool_use",
+						content: [
+							{ type: "tool_use", id: "native_1", name: "WebSearch" },
+							{ type: "tool_use", id: "native_2", name: "WebFetch" },
+						],
+					},
+				}),
+			);
+			assert.equal(session.bridge.expectedBatchSize, null);
+
+			// Multi-block core MCP tool_use across separate assistant frames for the same message.id
+			// (mixed with a native WebSearch block that must be ignored)
+			session.handleStdoutLine(
+				JSON.stringify({
+					type: "assistant",
+					message: {
+						id: "msg_3",
 						stop_reason: null,
-						content: [{ type: "tool_use", id: "tool_1", name: "read" }],
+						content: [
+							{ type: "tool_use", id: "native_3", name: "WebSearch" },
+							{ type: "tool_use", id: "tool_1", name: "mcp__core__read" },
+						],
 					},
 				}),
 			);
@@ -732,9 +763,9 @@ rl.on("line", () => {
 				JSON.stringify({
 					type: "assistant",
 					message: {
-						id: "msg_2",
+						id: "msg_3",
 						stop_reason: "tool_use",
-						content: [{ type: "tool_use", id: "tool_2", name: "read" }],
+						content: [{ type: "tool_use", id: "tool_2", name: "mcp__core__bash" }],
 					},
 				}),
 			);
@@ -913,6 +944,165 @@ rl.on("line", (line) => {
 		} finally {
 			await driver.dispose();
 			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("native web tool routing", () => {
+	const sampleTools = [
+		{ name: "read", description: "Read file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+		{ name: "web_search", description: "DeepSeek web search", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+		{ name: "web_fetch", description: "DeepSeek web fetch", parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] } },
+	] as any;
+
+	it("filters suppressed web tools per driver while keeping other Pi tools", () => {
+		assert.deepEqual(
+			filterAgyCoreTools(sampleTools).map((t) => t.name),
+			["read", "web_fetch"],
+		);
+		assert.deepEqual(
+			filterClaudeCoreTools(sampleTools).map((t) => t.name),
+			["read"],
+		);
+	});
+
+	it("AgySubDriver omits web_search from core MCP and directs searches to built-in search_web", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-web-tools-test-"));
+		const captureFile = path.join(tmpRoot, "capture.json");
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+let mcpUrl = "";
+let routingAppend = "";
+rl.on("line", async (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		mcpUrl = msg.params?.mcpServers?.[0]?.url || "";
+		routingAppend = msg.params?._meta?.antigravity?.systemPrompt?.append || "";
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-web" } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		const res = await fetch(mcpUrl, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+		});
+		const listPayload = await res.json();
+		fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+			routingAppend,
+			mcpToolNames: (listPayload.result?.tools || []).map((t) => t.name),
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			id: msg.id,
+			result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } },
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const events = await collectStreamEvents(
+				driver.streamSimple(
+					{ id: "gemini-4-carbon", api: "antigravity-acp", provider: "antigravity" } as any,
+					{
+						messages: [
+							{ role: "system", content: "", tools: sampleTools },
+							{ role: "user", content: "search something" },
+						],
+					} as any,
+				),
+			);
+			assert.ok(events.some((e) => e.type === "done"));
+			const captured = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+			assert.deepEqual(captured.mcpToolNames, ["read", "web_fetch"]);
+			assert.match(captured.routingAppend, /built-in `search_web`/);
+			assert.equal(captured.routingAppend.includes('ToolName: "web_search"'), false);
+			assert.equal(captured.routingAppend.includes('ToolName: "web_fetch"'), true);
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("ClaudeSubDriver enables built-in WebSearch/WebFetch and omits web_search/web_fetch from core MCP", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-web-tools-test-"));
+		const captureFile = path.join(tmpRoot, "capture.json");
+		const fakeClaude = path.join(tmpRoot, "fake-claude.mjs");
+		fs.writeFileSync(
+			fakeClaude,
+			`import fs from "node:fs";
+import readline from "node:readline";
+const argv = process.argv.slice(2);
+const getArg = (flag) => {
+	const idx = argv.indexOf(flag);
+	return idx >= 0 ? argv[idx + 1] : undefined;
+};
+const mcpConfig = JSON.parse(getArg("--mcp-config") || "{}");
+const mcpUrl = mcpConfig?.mcpServers?.core?.url || "";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", async () => {
+	const res = await fetch(mcpUrl, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+	});
+	const listPayload = await res.json();
+	fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+		toolsFlag: getArg("--tools"),
+		systemPrompt: getArg("--system-prompt"),
+		mcpToolNames: (listPayload.result?.tools || []).map((t) => t.name),
+	}));
+	console.log(JSON.stringify({ type: "result", result: "ok", stop_reason: "end_turn" }));
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevClaude = process.env.PI_CLAUDE_SUB_BIN;
+		delete process.env.PI_CLAUDE_SUB_BIN;
+		const driver = new ClaudeSubDriver(fakeClaude);
+		try {
+			const events = await collectStreamEvents(
+				driver.streamSimple(
+					{ id: "claude-sonnet-5-5", api: "claude-code-stream-json", provider: "claude-code" } as any,
+					{
+						messages: [
+							{ role: "system", content: "Base prompt", tools: sampleTools },
+							{ role: "user", content: "search something" },
+						],
+					} as any,
+				),
+			);
+			assert.ok(events.some((e) => e.type === "done"));
+			const captured = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+			assert.equal(captured.toolsFlag, "WebSearch,WebFetch");
+			assert.deepEqual(captured.mcpToolNames, ["read"]);
+			assert.match(captured.systemPrompt, /`WebSearch` and `WebFetch`/);
+			assert.equal(captured.systemPrompt.includes("`web_search`"), false);
+			assert.equal(captured.systemPrompt.includes("`web_fetch`"), false);
+		} finally {
+			await driver.dispose();
+			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	});

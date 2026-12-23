@@ -24,12 +24,14 @@ All control calls use newline-delimited JSON-RPC 2.0 over stdin/stdout with a
 30-second handshake timeout (`HANDSHAKE_TIMEOUT_MS`) and `AbortSignal` support:
 
 1. `initialize` (`protocolVersion: 1`, `clientInfo: { name: "pi-core-agy-bridge", version: "0.1.0" }`).
-2. `session/new` with `cwd: sandboxDir`, the single HTTP MCP server `core`, and
-   `_meta.antigravity.systemPrompt.append` containing the routing directive,
-   host `process.cwd()`, compact tool signatures, and filtered Pi host context
-   from `extractAgyHostContext` (`cwd`, `project_context`, `skills`, custom
-   sections, and extra system text — excluding Pi's conflicting `preamble`,
-   `tools`, `rules`, `docs`, and `model` sections).
+2. `session/new` with `cwd: sandboxDir`, the single HTTP MCP server `core`
+   (excluding Pi's `web_search` via `filterAgyCoreTools` so Antigravity uses
+   its built-in `search_web`, while retaining `web_fetch` and all workspace
+   tools), and `_meta.antigravity.systemPrompt.append` containing the routing
+   directive, host `process.cwd()`, compact tool signatures, and filtered Pi
+   host context from `extractAgyHostContext` (`cwd`, `project_context`,
+   `skills`, custom sections, and extra system text — excluding Pi's
+   conflicting `preamble`, `tools`, `rules`, `docs`, and `model` sections).
 3. `session/set_model` with the resolved model ID. When only the model or
    effort changes on a warm session, `session/set_model` switches in place
    without respawning.
@@ -47,10 +49,11 @@ Unknown model IDs pass through unchanged.
 
 Incoming `session/request_permission` callbacks from `agy` are decided strictly:
 
-- **Allowed**: `call_mcp_tool` with `ServerName === "core"`, or `read_file`
-  targeting a clean absolute `/mcp/core/<name>.json` schema path (rejecting
-  relative paths, `..` traversal segments, NUL bytes, nested subdirectories,
-  bare `.json`, and non-JSON files).
+- **Allowed**: `call_mcp_tool` with `ServerName === "core"`, built-in
+  `search_web`, or `read_file` targeting a clean absolute
+  `/mcp/core/<name>.json` schema path (rejecting relative paths, `..`
+  traversal segments, NUL bytes, nested subdirectories, bare `.json`, and
+  non-JSON files).
 - **Denied**: all other tools (`run_command`, `edit_file`, `write_file`, other
   MCP servers). Returns a reject/deny option if offered, or `{ outcome: "cancelled" }`
   when only allow options exist (never falls back to an allow option).
@@ -72,7 +75,9 @@ scripts, used by tests and JS entry points) with:
 
 - `-p --input-format stream-json --output-format stream-json --verbose`
 - `--include-partial-messages --no-session-persistence`
-- `--tools ""` (disables all built-in Claude tools)
+- `--tools WebSearch,WebFetch` (keeps only Claude's built-in web tools enabled
+  while disabling built-in workspace tools; `filterClaudeCoreTools` suppresses
+  Pi's `web_search` and `web_fetch` from the `core` MCP catalog)
 - `--mcp-config <json> --strict-mcp-config` (registers only the `core` HTTP MCP
   server)
 - `--setting-sources "" --disable-slash-commands --permission-mode bypassPermissions`
@@ -91,9 +96,11 @@ maps to `low`; `undefined` or unknown values default to `high`.
   `sawPartialThinkingInStep` / `sawPartialTextInStep` flags.
 - Subsequent `assistant` summary frames skip thinking/text blocks already
   streamed as partials for the same `message.id`, reset partial flags when a
-  new `message.id` arrives without `message_start`, and count `tool_use` blocks
-  across split frames. Once `stop_reason !== null`, the total count is passed
-  to `bridge.setExpectedToolBatchSize(totalToolUses)` for immediate batch flush.
+  new `message.id` arrives without `message_start`, and count only
+  `mcp__core__*` `tool_use` blocks across split frames (ignoring native
+  `WebSearch`/`WebFetch` tool uses). Once `stop_reason !== null`, the total
+  count is passed to `bridge.setExpectedToolBatchSize(totalToolUses)` for
+  immediate batch flush.
 - `result` frames deliver `turn_done` (or `error` when `is_error` is true) with
   token usage (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
   `cache_creation_input_tokens`).

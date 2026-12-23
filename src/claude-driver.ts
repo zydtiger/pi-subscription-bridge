@@ -29,6 +29,17 @@ import {
 
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
+const CLAUDE_NATIVE_TOOLS = "WebSearch,WebFetch";
+const CLAUDE_SUPPRESSED_CORE_TOOLS = new Set(["web_search", "web_fetch"]);
+
+export function filterClaudeCoreTools(tools: Tool[]): Tool[] {
+	return tools.filter((t) => !CLAUDE_SUPPRESSED_CORE_TOOLS.has(t.name));
+}
+
+function isCoreMcpToolUseName(name: unknown): boolean {
+	return typeof name === "string" && name.startsWith("mcp__core__");
+}
+
 function computeToolsSignature(tools: Tool[]): string {
 	return JSON.stringify(
 		tools.map((t) => ({
@@ -112,12 +123,13 @@ class ClaudeWarmSession {
 		if (signal?.aborted) {
 			throw new Error("Request was aborted");
 		}
-		this.bridge.setTools(tools);
+		const bridgedTools = filterClaudeCoreTools(tools);
+		this.bridge.setTools(bridgedTools);
 		const mcpUrl = await this.bridge.start();
 		if (signal?.aborted) {
 			throw new Error("Request was aborted");
 		}
-		const toolsSignature = computeToolsSignature(tools);
+		const toolsSignature = computeToolsSignature(bridgedTools);
 
 		if (
 			this.proc &&
@@ -158,11 +170,11 @@ class ClaudeWarmSession {
 		});
 
 		const toolListText =
-			tools.length > 0 ? ` (${tools.map((t) => `\`${t.name}\``).join(", ")})` : "";
+			bridgedTools.length > 0 ? ` (${bridgedTools.map((t) => `\`${t.name}\``).join(", ")})` : "";
 		const corePrompt = [
 			systemPrompt || "You are an AI coding assistant running inside Pi Core Harness.",
 			"",
-			`IMPORTANT: All built-in tools are disabled. Use ONLY the \`mcp__core__*\` MCP tools provided by the \`core\` MCP server${toolListText} to inspect files and run commands.`,
+			`IMPORTANT: Built-in workspace tools are disabled; only built-in \`WebSearch\` and \`WebFetch\` are available. Use \`WebSearch\` and \`WebFetch\` for web lookups, and use ONLY the \`mcp__core__*\` MCP tools provided by the \`core\` MCP server${toolListText} to inspect files, edit code, and run commands.`,
 		].join("\n");
 
 		const args = [
@@ -175,7 +187,7 @@ class ClaudeWarmSession {
 			"--include-partial-messages",
 			"--no-session-persistence",
 			"--tools",
-			"",
+			CLAUDE_NATIVE_TOOLS,
 			"--mcp-config",
 			mcpConfig,
 			"--strict-mcp-config",
@@ -315,7 +327,7 @@ class ClaudeWarmSession {
 					!this.sawPartialTextInStep
 				) {
 					this.pushDelta("text", b.text);
-				} else if (b?.type === "tool_use") {
+				} else if (b?.type === "tool_use" && isCoreMcpToolUseName(b.name)) {
 					if (typeof b.id === "string" && b.id) {
 						this.seenToolUseIds.add(b.id);
 					} else {
