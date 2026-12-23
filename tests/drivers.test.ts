@@ -111,34 +111,69 @@ describe("resolveClaudeEffort", () => {
 		assert.equal(resolveClaudeEffort(undefined), "high");
 		assert.equal(resolveClaudeEffort("unknown"), "high");
 	});
+
+	it("clamps to discovered thinkingLevelMap tiers when provided", () => {
+		const threeTier = {
+			off: null,
+			minimal: null,
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: null,
+			max: null,
+		} as const;
+		assert.equal(resolveClaudeEffort("minimal", threeTier), "low");
+		assert.equal(resolveClaudeEffort("medium", threeTier), "medium");
+		assert.equal(resolveClaudeEffort("max", threeTier), "high");
+		assert.equal(resolveClaudeEffort(undefined, threeTier), "high");
+	});
 });
 
 describe("resolveAgyModelId", () => {
-	it("maps 3-tier gemini-4-carbon reasoning levels", () => {
-		assert.equal(resolveAgyModelId("gemini-4-carbon", "minimal"), "gemini-4-carbon-low");
-		assert.equal(resolveAgyModelId("gemini-4-carbon", "low"), "gemini-4-carbon-low");
-		assert.equal(resolveAgyModelId("gemini-4-carbon", "medium"), "gemini-4-carbon-medium");
-		assert.equal(resolveAgyModelId("gemini-4-carbon", undefined), "gemini-4-carbon-medium");
-		assert.equal(resolveAgyModelId("gemini-4-carbon", "high"), "gemini-4-carbon-high");
-		assert.equal(resolveAgyModelId("gemini-4-carbon", "xhigh"), "gemini-4-carbon-high");
-		assert.equal(resolveAgyModelId("gemini-4-carbon", "max"), "gemini-4-carbon-high");
+	const threeTier = {
+		off: null,
+		minimal: null,
+		low: "low",
+		medium: "medium",
+		high: "high",
+		xhigh: null,
+		max: null,
+	} as const;
+	const fourTier = {
+		off: null,
+		minimal: null,
+		low: "low",
+		medium: "medium",
+		high: "high",
+		xhigh: "xhigh",
+		max: null,
+	} as const;
+
+	it("maps 3-tier models dynamically via thinkingLevelMap", () => {
+		assert.equal(resolveAgyModelId("gemini-4-carbon", "minimal", threeTier), "gemini-4-carbon-low");
+		assert.equal(resolveAgyModelId("gemini-4-carbon", "low", threeTier), "gemini-4-carbon-low");
+		assert.equal(resolveAgyModelId("gemini-4-carbon", "medium", threeTier), "gemini-4-carbon-medium");
+		assert.equal(resolveAgyModelId("gemini-4-carbon", undefined, threeTier), "gemini-4-carbon-medium");
+		assert.equal(resolveAgyModelId("gemini-4-carbon", "high", threeTier), "gemini-4-carbon-high");
+		assert.equal(resolveAgyModelId("gemini-4-carbon", "xhigh", threeTier), "gemini-4-carbon-high");
+		assert.equal(resolveAgyModelId("gemini-4-carbon", "max", threeTier), "gemini-4-carbon-high");
 	});
 
-	it("maps 4-tier gemini-4-neon, gemini-4-hydrogen, and gemini-helium reasoning levels", () => {
+	it("maps 4-tier models dynamically via thinkingLevelMap", () => {
 		for (const model of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"]) {
-			assert.equal(resolveAgyModelId(model, "minimal"), `${model}-low`);
-			assert.equal(resolveAgyModelId(model, "low"), `${model}-low`);
-			assert.equal(resolveAgyModelId(model, "medium"), `${model}-medium`);
-			assert.equal(resolveAgyModelId(model, "high"), `${model}-high`);
-			assert.equal(resolveAgyModelId(model, undefined), `${model}-high`);
-			assert.equal(resolveAgyModelId(model, "xhigh"), `${model}-xhigh`);
-			assert.equal(resolveAgyModelId(model, "max"), `${model}-xhigh`);
+			assert.equal(resolveAgyModelId(model, "minimal", fourTier), `${model}-low`);
+			assert.equal(resolveAgyModelId(model, "low", fourTier), `${model}-low`);
+			assert.equal(resolveAgyModelId(model, "medium", fourTier), `${model}-medium`);
+			assert.equal(resolveAgyModelId(model, "high", fourTier), `${model}-high`);
+			assert.equal(resolveAgyModelId(model, undefined, fourTier), `${model}-high`);
+			assert.equal(resolveAgyModelId(model, "xhigh", fourTier), `${model}-xhigh`);
+			assert.equal(resolveAgyModelId(model, "max", fourTier), `${model}-xhigh`);
 		}
 	});
 
-	it("leaves non-registered and removed model IDs untouched", () => {
+	it("leaves models without a thinkingLevelMap untouched", () => {
+		assert.equal(resolveAgyModelId("gemini-pro-orchestrator", "high"), "gemini-pro-orchestrator");
 		assert.equal(resolveAgyModelId("claude-opus-5-5", "high"), "claude-opus-5-5");
-		assert.equal(resolveAgyModelId("claude-sonnet-5-5", "low"), "claude-sonnet-5-5");
 		assert.equal(resolveAgyModelId("custom-model", "high"), "custom-model");
 	});
 });
@@ -420,7 +455,7 @@ describe("driver error handling and disposeSync", () => {
 
 		const beforeExitListeners = process.listenerCount("exit");
 		try {
-			registerExtension(mockPi as any);
+			await registerExtension(mockPi as any);
 			assert.equal(handlers.has("tool_result"), false, "tool_result clipper must be removed");
 			assert.equal(process.listenerCount("exit"), beforeExitListeners + 1);
 
@@ -1100,6 +1135,99 @@ rl.on("line", async () => {
 			assert.match(captured.systemPrompt, /`WebSearch` and `WebFetch`/);
 			assert.equal(captured.systemPrompt.includes("`web_search`"), false);
 			assert.equal(captured.systemPrompt.includes("`web_fetch`"), false);
+		} finally {
+			await driver.dispose();
+			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("ClaudeSubDriver omits --effort for non-reasoning models and clamps effort for reasoning models", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-effort-test-"));
+		const captureFile = path.join(tmpRoot, "argv.jsonl");
+		const fakeClaude = path.join(tmpRoot, "fake-claude.mjs");
+		fs.writeFileSync(
+			fakeClaude,
+			`import fs from "node:fs";
+import readline from "node:readline";
+const argv = process.argv.slice(2);
+const effortIdx = argv.indexOf("--effort");
+const hasEffort = effortIdx >= 0;
+const effortValue = hasEffort ? argv[effortIdx + 1] : null;
+const modelIdx = argv.indexOf("--model");
+const modelValue = modelIdx >= 0 ? argv[modelIdx + 1] : null;
+fs.appendFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ model: modelValue, hasEffort, effort: effortValue }) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", () => {
+	console.log(JSON.stringify({ type: "result", result: "ok", stop_reason: "end_turn" }));
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevClaude = process.env.PI_CLAUDE_SUB_BIN;
+		delete process.env.PI_CLAUDE_SUB_BIN;
+		const driver = new ClaudeSubDriver(fakeClaude);
+		try {
+			// 1. Non-reasoning model with no effort tiers and reasoning=undefined -> omit --effort
+			const nonReasoningModel = {
+				id: "claude-legacy-fast",
+				api: "claude-code-stream-json",
+				provider: "claude-code",
+				reasoning: false,
+			} as any;
+			const e1 = await collectStreamEvents(
+				driver.streamSimple(nonReasoningModel, {
+					messages: [{ role: "user", content: "hello" }],
+				} as any),
+			);
+			assert.ok(e1.some((e) => e.type === "done"));
+
+			// 2. Reasoning model with 3-tier thinkingLevelMap -> clamp "max" to "high"
+			const reasoningModel = {
+				id: "claude-haiku-5-5",
+				api: "claude-code-stream-json",
+				provider: "claude-code",
+				reasoning: true,
+				thinkingLevelMap: {
+					off: null,
+					minimal: null,
+					low: "low",
+					medium: "medium",
+					high: "high",
+					xhigh: null,
+					max: null,
+				},
+			} as any;
+			const e2 = await collectStreamEvents(
+				driver.streamSimple(
+					reasoningModel,
+					{ messages: [{ role: "user", content: "think" }] } as any,
+					{ reasoning: "max" } as any,
+				),
+			);
+			assert.ok(e2.some((e) => e.type === "done"));
+
+			// 3. Same reasoning model with "medium" -> respawns with --effort medium
+			const e3 = await collectStreamEvents(
+				driver.streamSimple(
+					reasoningModel,
+					{ messages: [{ role: "user", content: "think medium" }] } as any,
+					{ reasoning: "medium" } as any,
+				),
+			);
+			assert.ok(e3.some((e) => e.type === "done"));
+
+			const spawns = fs
+				.readFileSync(captureFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			assert.deepEqual(spawns, [
+				{ model: "claude-legacy-fast", hasEffort: false, effort: null },
+				{ model: "claude-haiku-5-5", hasEffort: true, effort: "high" },
+				{ model: "claude-haiku-5-5", hasEffort: true, effort: "medium" },
+			]);
 		} finally {
 			await driver.dispose();
 			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;

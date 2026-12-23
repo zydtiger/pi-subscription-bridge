@@ -3,9 +3,10 @@
 ## Module boundaries
 
 ```text
-src/index.ts               Binary resolution, Pi provider registration, lifecycle hooks
-src/agy-acp-driver.ts      Warm `agy acp` JSON-RPC 2.0 session and `AgySubDriver`
-src/claude-driver.ts       Warm `claude -p` stream-JSON session and `ClaudeSubDriver`
+src/index.ts               Binary resolution, native Pi provider registration, lifecycle hooks
+src/model-catalog.ts       Dynamic catalog normalization, family metadata defaults, Provider factory
+src/agy-acp-driver.ts      Warm `agy acp` JSON-RPC 2.0 session, discovery probe, and `AgySubDriver`
+src/claude-driver.ts       Warm `claude -p` stream-JSON session, discovery probe, and `ClaudeSubDriver`
 src/mcp-bridge.ts          Loopback HTTP Streamable MCP coroutine server + env scrubber
 src/stream-emitter.ts      Balanced Pi `AssistantMessageEventStream` block state machine
 src/transcript-sync.ts     Prefix fingerprinting, delta prompts, tool-result matching
@@ -13,10 +14,10 @@ src/transcript-sync.ts     Prefix fingerprinting, delta prompts, tool-result mat
 
 Dependency direction is strictly downward:
 
-- `index.ts` -> drivers
-- drivers -> `mcp-bridge.ts`, `stream-emitter.ts`, `transcript-sync.ts`
+- `index.ts` -> drivers, `model-catalog.ts`
+- drivers -> `model-catalog.ts`, `mcp-bridge.ts`, `stream-emitter.ts`, `transcript-sync.ts`
 - `stream-emitter.ts` -> `mcp-bridge.ts` (type-only `SuspendedMcpCall`)
-- `mcp-bridge.ts` and `transcript-sync.ts` have no internal module imports
+- `model-catalog.ts`, `mcp-bridge.ts`, and `transcript-sync.ts` have no internal module imports
 
 ## Binary resolution and registration
 
@@ -29,8 +30,14 @@ Dependency direction is strictly downward:
 3. If unset or blank, `findOnPath` searches `process.env.PATH` for an executable
    regular file (`statSync().isFile()` and `X_OK`).
 
-Providers are registered only when a binary resolves. When at least one driver
-is created, `index.ts` binds:
+Providers are registered as complete native Pi `Provider` instances
+(`createSubscriptionProvider` in `src/model-catalog.ts`) only when a binary
+resolves. Each provider implements `refreshModels` with persisted catalog
+restoration, a 6-hour freshness TTL keyed on the resolved binary realpath,
+startup bootstrap when no fresh persisted cache exists and `PI_OFFLINE` is unset,
+and model-family fallback metadata (`resolveFamilyModelMetadata`) so Pi can
+compose `~/.pi/agent/models.json` `modelOverrides` on top without code edits.
+When at least one driver is created, `index.ts` binds:
 
 - `message_end` and `turn_end` -> `driver.syncFinalizedAssistantMessage(msg)`
 - `session_shutdown` -> removes the `process` `exit` listener and awaits

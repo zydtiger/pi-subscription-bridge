@@ -28,6 +28,10 @@ Test files:
 - `tests/mcp-bridge.test.ts`: loopback HTTP authentication, JSON Schema
   preservation, batch coalescing, FIFO outcome ordering, abort signals,
   keep-alive shutdown, malformed socket resilience, and error handling.
+- `tests/model-catalog.test.ts`: family metadata defaults, `agy`/`claude`
+  catalog normalization, `isOfflineEnv`, `isPersistedCatalogFresh`,
+  `readPersistedCatalog`, `createSubscriptionProvider` refresh/TTL/persistence
+  lifecycle, and fake-subprocess discovery probes.
 - `tests/stream-emitter.test.ts`: balanced `thinking_*`, `text_*`, and
   `toolcall_*` event emission.
 - `tests/transcript-sync.test.ts`: SHA-256 prefix fingerprinting, prompt delta
@@ -36,8 +40,15 @@ Test files:
 
 ## Non-destructive Pi smoke check
 
-When `pi` is installed locally, verify real extension loading without network
-access or session writes:
+When `pi` is installed locally, verify cold-start online discovery from local
+CLIs (populates `models-store.json` without starting a chat session):
+
+```sh
+pi --no-extensions -e ./src/index.ts --list-models
+```
+
+Verify warm-cache offline loading without subprocess discovery (with an empty
+`models-store.json`, `--offline` skips subprocess discovery by design):
 
 ```sh
 pi --no-extensions -e ./src/index.ts --offline --list-models

@@ -1,4 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import os from "node:os";
 import readline from "node:readline";
 import {
 	type Api,
@@ -11,6 +12,7 @@ import {
 	getCurrentTools,
 	type Model,
 	type SimpleStreamOptions,
+	type ThinkingLevelMap,
 	type Tool,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -19,6 +21,12 @@ import {
 	CoroutineMcpBridge,
 	type SuspendedMcpCall,
 } from "./mcp-bridge.ts";
+import {
+	type CatalogBuildOptions,
+	type DiscoveredCatalog,
+	extractSupportedEffortTiers,
+	normalizeClaudeCatalog,
+} from "./model-catalog.ts";
 import { type LiveDeltaSink, StreamBlockEmitter } from "./stream-emitter.ts";
 import {
 	buildTurnPromptDelta,
@@ -29,8 +37,14 @@ import {
 
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
+export const CLAUDE_PROVIDER_ID = "claude-code";
+export const CLAUDE_API: Api = "claude-code-stream-json";
+export const CLAUDE_BASE_URL = "http://127.0.0.1/claude-code";
+
+const CLAUDE_DISCOVERY_TIMEOUT_MS = 15_000;
 const CLAUDE_NATIVE_TOOLS = "WebSearch,WebFetch";
 const CLAUDE_SUPPRESSED_CORE_TOOLS = new Set(["web_search", "web_fetch"]);
+const CLAUDE_EFFORT_SET = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
 
 export function filterClaudeCoreTools(tools: Tool[]): Tool[] {
 	return tools.filter((t) => !CLAUDE_SUPPRESSED_CORE_TOOLS.has(t.name));
@@ -50,7 +64,29 @@ function computeToolsSignature(tools: Tool[]): string {
 	);
 }
 
-export function resolveClaudeEffort(reasoning?: string): ClaudeEffort {
+export function resolveClaudeEffort(
+	reasoning?: string,
+	thinkingLevelMap?: ThinkingLevelMap,
+): ClaudeEffort {
+	const supported = extractSupportedEffortTiers(thinkingLevelMap).filter(
+		(tier): tier is ClaudeEffort => CLAUDE_EFFORT_SET.has(tier),
+	);
+	if (supported.length > 0) {
+		if (reasoning) {
+			const mapped = thinkingLevelMap?.[reasoning as keyof ThinkingLevelMap];
+			if (typeof mapped === "string" && supported.includes(mapped as ClaudeEffort)) {
+				return mapped as ClaudeEffort;
+			}
+			if (reasoning === "minimal") {
+				return supported[0]!;
+			}
+			if (reasoning === "xhigh" || reasoning === "max") {
+				return supported[supported.length - 1]!;
+			}
+		}
+		return supported.includes("high") ? "high" : supported[supported.length - 1]!;
+	}
+
 	switch (reasoning) {
 		case "low":
 		case "medium":
@@ -65,12 +101,150 @@ export function resolveClaudeEffort(reasoning?: string): ClaudeEffort {
 	}
 }
 
+export async function discoverClaudeModels(
+	claudeBin: string,
+	signal?: AbortSignal,
+	options?: Partial<CatalogBuildOptions> & { timeoutMs?: number },
+): Promise<DiscoveredCatalog> {
+	if (signal?.aborted) {
+		throw new Error("Claude model discovery aborted");
+	}
+	const timeoutMs = options?.timeoutMs ?? CLAUDE_DISCOVERY_TIMEOUT_MS;
+	const args = [
+		"-p",
+		"--input-format",
+		"stream-json",
+		"--output-format",
+		"stream-json",
+		"--verbose",
+		"--no-session-persistence",
+		"--setting-sources",
+		"",
+		"--disable-slash-commands",
+	];
+	const isJsScript = claudeBin.endsWith(".mjs") || claudeBin.endsWith(".js");
+	const spawnCmd = isJsScript ? process.env.NODE_BIN || "node" : claudeBin;
+	const spawnArgs = isJsScript ? [claudeBin, ...args] : args;
+
+	const proc = spawn(spawnCmd, spawnArgs, {
+		cwd: os.tmpdir(),
+		stdio: ["pipe", "pipe", "pipe"],
+		env: buildSubprocessEnv(),
+	});
+
+	let stderrTail = "";
+	const requestId = "pi-discover";
+
+	return await new Promise<DiscoveredCatalog>((resolve, reject) => {
+		let settled = false;
+		let rl: readline.Interface | null = null;
+		const cleanup = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			rl?.close();
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// ignore
+			}
+		};
+		const finish = (err: Error | null, catalog?: DiscoveredCatalog) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			if (err) reject(err);
+			else resolve(catalog!);
+		};
+		const onAbort = () => finish(new Error("Claude model discovery aborted"));
+		const timer = setTimeout(() => {
+			finish(new Error(`claude initialize timed out after ${timeoutMs}ms`));
+		}, timeoutMs);
+		signal?.addEventListener("abort", onAbort, { once: true });
+
+		proc.stderr.on("data", (chunk: Buffer) => {
+			stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+		});
+
+		rl = readline.createInterface({ input: proc.stdout });
+		rl.on("line", (line) => {
+			const trimmed = line.trim();
+			if (!trimmed) return;
+			let msg: any;
+			try {
+				msg = JSON.parse(trimmed);
+			} catch {
+				return;
+			}
+			if (!msg || typeof msg !== "object") return;
+			if (
+				msg.type === "control_response" &&
+				msg.response &&
+				msg.response.request_id === requestId
+			) {
+				if (msg.response.subtype !== "success") {
+					finish(
+						new Error(
+							msg.response.error ||
+								`claude initialize failed: ${JSON.stringify(msg.response)}`,
+						),
+					);
+					return;
+				}
+				const catalog = normalizeClaudeCatalog(msg.response.response, {
+					providerId: options?.providerId ?? CLAUDE_PROVIDER_ID,
+					api: options?.api ?? CLAUDE_API,
+					baseUrl: options?.baseUrl ?? CLAUDE_BASE_URL,
+				});
+				if (catalog.models.length === 0) {
+					finish(new Error("Claude model discovery returned no models"));
+					return;
+				}
+				finish(null, catalog);
+			}
+		});
+
+		proc.on("error", (err) => {
+			finish(
+				new Error(
+					`claude discovery error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				),
+			);
+		});
+		proc.stdin.on("error", (err) => {
+			finish(
+				new Error(
+					`claude discovery stdin error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				),
+			);
+		});
+		proc.on("exit", (code, sig) => {
+			finish(
+				new Error(
+					`claude discovery exited (code=${code}, signal=${sig})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				),
+			);
+		});
+
+		try {
+			proc.stdin.write(
+				`${JSON.stringify({
+					type: "control_request",
+					request_id: requestId,
+					request: { subtype: "initialize" },
+				})}\n`,
+			);
+		} catch (err) {
+			finish(err instanceof Error ? err : new Error(String(err)));
+		}
+	});
+}
+
 class ClaudeWarmSession {
 	private proc: ChildProcessWithoutNullStreams | null = null;
 	private bridge = new CoroutineMcpBridge({ coalesceMs: 40 });
 	private sessionGeneration = 0;
 	private activeModelId = "";
-	private activeEffort: ClaudeEffort = "high";
+	private activeEffort: ClaudeEffort | undefined = undefined;
 	private activeSystemPrompt = "";
 	private activeToolsSignature = "";
 
@@ -115,7 +289,7 @@ class ClaudeWarmSession {
 
 	async ensureStarted(
 		modelId: string,
-		effort: ClaudeEffort,
+		effort: ClaudeEffort | undefined,
 		systemPrompt: string,
 		tools: Tool[],
 		signal?: AbortSignal,
@@ -198,8 +372,7 @@ class ClaudeWarmSession {
 			"bypassPermissions",
 			"--model",
 			modelId,
-			"--effort",
-			effort,
+			...(effort ? ["--effort", effort] : []),
 			"--system-prompt",
 			corePrompt,
 		];
@@ -269,6 +442,7 @@ class ClaudeWarmSession {
 		} catch {
 			return;
 		}
+		if (!evt || typeof evt !== "object") return;
 
 		// Real-time token deltas when `--include-partial-messages` is active
 		if (evt.type === "stream_event" && evt.event) {
@@ -417,6 +591,7 @@ class ClaudeWarmSession {
 		this.resolveSuspendedCalls("Session reset");
 		this.bridge.abortQueuedCalls("Session reset");
 		this.activeModelId = "";
+		this.activeEffort = undefined;
 		this.activeSystemPrompt = "";
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
@@ -445,6 +620,7 @@ class ClaudeWarmSession {
 		this.resolveSuspendedCalls("Session reset");
 		this.bridge.abortQueuedCalls("Session disposed");
 		this.activeModelId = "";
+		this.activeEffort = undefined;
 		this.activeSystemPrompt = "";
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
@@ -484,7 +660,11 @@ export class ClaudeSubDriver {
 		const transcript = collapseSystemMessages(context);
 		const systemPrompt = getCurrentSystemPrompt(transcript.messages);
 		const tools = getCurrentTools(transcript.messages);
-		const effort = resolveClaudeEffort(options?.reasoning);
+		const hasEffortTiers = extractSupportedEffortTiers(model.thinkingLevelMap).length > 0;
+		const effort: ClaudeEffort | undefined =
+			model.reasoning === false && !hasEffortTiers && options?.reasoning === undefined
+				? undefined
+				: resolveClaudeEffort(options?.reasoning, model.thinkingLevelMap);
 
 		(async () => {
 			const output: AssistantMessage = {

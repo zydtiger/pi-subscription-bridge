@@ -1,40 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AgySubDriver } from "./agy-acp-driver.ts";
-import { ClaudeSubDriver } from "./claude-driver.ts";
-
-const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-
-const AGY_FOUR_TIER_EFFORTS = {
-	off: null,
-	minimal: null,
-	low: "low",
-	medium: "medium",
-	high: "high",
-	xhigh: "xhigh",
-	max: null,
-} as const;
-
-const AGY_THREE_TIER_EFFORTS = {
-	off: null,
-	minimal: null,
-	low: "low",
-	medium: "medium",
-	high: "high",
-	xhigh: null,
-	max: null,
-} as const;
-
-const CLAUDE_FIVE_TIER_EFFORTS = {
-	off: null,
-	minimal: null,
-	low: "low",
-	medium: "medium",
-	high: "high",
-	xhigh: "xhigh",
-	max: "max",
-} as const;
+import {
+	AGY_API,
+	AGY_BASE_URL,
+	AGY_PROVIDER_ID,
+	AgySubDriver,
+	discoverAgyModels,
+} from "./agy-acp-driver.ts";
+import {
+	CLAUDE_API,
+	CLAUDE_BASE_URL,
+	CLAUDE_PROVIDER_ID,
+	ClaudeSubDriver,
+	discoverClaudeModels,
+} from "./claude-driver.ts";
+import {
+	createSubscriptionProvider,
+	DEFAULT_REFRESH_TTL_MS,
+	isOfflineEnv,
+	isPersistedCatalogFresh,
+	readPersistedCatalog,
+	resolveBinarySourceTag,
+} from "./model-catalog.ts";
 
 function isExecutableFile(candidate: string): boolean {
 	try {
@@ -78,9 +66,41 @@ export function resolveRunnerBinary(
 	return trimmed;
 }
 
-export default function (pi: ExtensionAPI): void {
+export default async function (pi: ExtensionAPI): Promise<void> {
 	const agyBin = resolveRunnerBinary(process.env.PI_AGY_SUB_BIN, "agy");
 	const claudeBin = resolveRunnerBinary(process.env.PI_CLAUDE_SUB_BIN, "claude");
+	const offline = isOfflineEnv();
+
+	const agyCached = agyBin ? readPersistedCatalog(AGY_PROVIDER_ID, AGY_API) : undefined;
+	const claudeCached = claudeBin
+		? readPersistedCatalog(CLAUDE_PROVIDER_ID, CLAUDE_API)
+		: undefined;
+	const now = Date.now();
+	const agyCacheFresh = agyBin
+		? isPersistedCatalogFresh(agyCached, agyBin, DEFAULT_REFRESH_TTL_MS, now)
+		: false;
+	const claudeCacheFresh = claudeBin
+		? isPersistedCatalogFresh(claudeCached, claudeBin, DEFAULT_REFRESH_TTL_MS, now)
+		: false;
+
+	// Startup discovery: when PI_OFFLINE is not set and the persisted catalog is
+	// missing or stale (TTL expired or resolved binary realpath changed), probe
+	// once during extension load so non-interactive startup commands
+	// (`pi --list-models`, `pi -p --model ...`) see fresh models immediately.
+	// Fresh warm starts hydrate from models-store without spawning CLIs; failed
+	// re-probes fall back to any cached catalog.
+	const [agyBootstrap, claudeBootstrap] = await Promise.all([
+		agyBin && !offline && !agyCacheFresh
+			? discoverAgyModels(agyBin).catch(() => undefined)
+			: Promise.resolve(undefined),
+		claudeBin && !offline && !claudeCacheFresh
+			? discoverClaudeModels(claudeBin).catch(() => undefined)
+			: Promise.resolve(undefined),
+	]);
+	const agyFreshBootstrap =
+		agyBootstrap && agyBootstrap.models.length > 0 ? agyBootstrap : undefined;
+	const claudeFreshBootstrap =
+		claudeBootstrap && claudeBootstrap.models.length > 0 ? claudeBootstrap : undefined;
 
 	const drivers: Array<{
 		dispose(): Promise<void>;
@@ -92,90 +112,50 @@ export default function (pi: ExtensionAPI): void {
 		const agyDriver = new AgySubDriver(agyBin);
 		drivers.push(agyDriver);
 
-		pi.registerProvider("antigravity", {
-			name: "Antigravity",
-			baseUrl: "http://127.0.0.1/antigravity",
-			apiKey: "antigravity-subscription",
-			api: "antigravity-acp",
-			models: [
-				{
-					id: "gemini-4-hydrogen",
-					name: "Gemini 4 Hydrogen",
-					reasoning: true,
-					thinkingLevelMap: AGY_FOUR_TIER_EFFORTS,
-					input: ["text"],
-					cost: ZERO_COST,
-					contextWindow: 1048576,
-					maxTokens: 65536,
-				},
-				{
-					id: "gemini-4-carbon",
-					name: "Gemini 4 Carbon",
-					reasoning: true,
-					thinkingLevelMap: AGY_THREE_TIER_EFFORTS,
-					input: ["text"],
-					cost: ZERO_COST,
-					contextWindow: 1048576,
-					maxTokens: 65536,
-				},
-				{
-					id: "gemini-4-neon",
-					name: "Gemini 4 Neon",
-					reasoning: true,
-					thinkingLevelMap: AGY_FOUR_TIER_EFFORTS,
-					input: ["text"],
-					cost: ZERO_COST,
-					contextWindow: 1048576,
-					maxTokens: 65536,
-				},
-				{
-					id: "gemini-helium",
-					name: "Gemini Helium",
-					reasoning: true,
-					thinkingLevelMap: AGY_FOUR_TIER_EFFORTS,
-					input: ["text"],
-					cost: ZERO_COST,
-					contextWindow: 1048576,
-					maxTokens: 65536,
-				},
-			] as any,
-			streamSimple: agyDriver.streamSimple,
-		});
+		pi.registerProvider(
+			createSubscriptionProvider({
+				id: AGY_PROVIDER_ID,
+				name: "Antigravity",
+				api: AGY_API,
+				baseUrl: AGY_BASE_URL,
+				authName: "Antigravity CLI subscription",
+				authApiKey: "antigravity-subscription",
+				resolveBinary: () => resolveRunnerBinary(process.env.PI_AGY_SUB_BIN, "agy"),
+				discover: (bin, signal) => discoverAgyModels(bin, signal),
+				streamSimple: agyDriver.streamSimple,
+				initialCatalog: agyFreshBootstrap ?? agyCached?.catalog,
+				initialSource: agyFreshBootstrap
+					? resolveBinarySourceTag(agyBin)
+					: agyCached?.source,
+				initialCheckedAt: agyFreshBootstrap ? undefined : agyCached?.checkedAt,
+				initialPersisted: !agyFreshBootstrap && Boolean(agyCached),
+			}),
+		);
 	}
 
 	if (claudeBin) {
 		const claudeDriver = new ClaudeSubDriver(claudeBin);
 		drivers.push(claudeDriver);
 
-		pi.registerProvider("claude-code", {
-			name: "Claude Code",
-			baseUrl: "http://127.0.0.1/claude-code",
-			apiKey: "claude-code-subscription",
-			api: "claude-code-stream-json",
-			models: [
-				{
-					id: "claude-opus-5-5",
-					name: "Claude Opus 5.5",
-					reasoning: true,
-					thinkingLevelMap: CLAUDE_FIVE_TIER_EFFORTS,
-					input: ["text"],
-					cost: ZERO_COST,
-					contextWindow: 1000000,
-					maxTokens: 64000,
-				},
-				{
-					id: "claude-sonnet-5-5",
-					name: "Claude Sonnet 5.5",
-					reasoning: true,
-					thinkingLevelMap: CLAUDE_FIVE_TIER_EFFORTS,
-					input: ["text"],
-					cost: ZERO_COST,
-					contextWindow: 1000000,
-					maxTokens: 64000,
-				},
-			] as any,
-			streamSimple: claudeDriver.streamSimple,
-		});
+		pi.registerProvider(
+			createSubscriptionProvider({
+				id: CLAUDE_PROVIDER_ID,
+				name: "Claude Code",
+				api: CLAUDE_API,
+				baseUrl: CLAUDE_BASE_URL,
+				authName: "Claude Code CLI subscription",
+				authApiKey: "claude-code-subscription",
+				resolveBinary: () => resolveRunnerBinary(process.env.PI_CLAUDE_SUB_BIN, "claude"),
+				discover: (bin, signal) => discoverClaudeModels(bin, signal),
+				streamSimple: claudeDriver.streamSimple,
+				initialCatalog: claudeFreshBootstrap ?? claudeCached?.catalog,
+				initialSource: claudeFreshBootstrap
+					? resolveBinarySourceTag(claudeBin)
+					: claudeCached?.source,
+				initialCheckedAt: claudeFreshBootstrap ? undefined : claudeCached?.checkedAt,
+				initialPersisted: !claudeFreshBootstrap && Boolean(claudeCached),
+			}),
+		);
 	}
 
 	if (drivers.length > 0) {

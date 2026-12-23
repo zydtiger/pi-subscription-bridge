@@ -13,6 +13,7 @@ import {
 	getCurrentTools,
 	type Model,
 	type SimpleStreamOptions,
+	type ThinkingLevelMap,
 	type Tool,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -21,6 +22,13 @@ import {
 	CoroutineMcpBridge,
 	type SuspendedMcpCall,
 } from "./mcp-bridge.ts";
+import {
+	type CatalogBuildOptions,
+	type DiscoveredCatalog,
+	type EffortTier,
+	extractSupportedEffortTiers,
+	normalizeAgyCatalog,
+} from "./model-catalog.ts";
 import { type LiveDeltaSink, StreamBlockEmitter } from "./stream-emitter.ts";
 import {
 	buildTurnPromptDelta,
@@ -36,14 +44,11 @@ interface PendingRpc {
 }
 
 const HANDSHAKE_TIMEOUT_MS = 30_000;
+const DISCOVERY_TIMEOUT_MS = 15_000;
 
-const THREE_TIER_MODELS = new Set(["gemini-4-carbon"]);
-
-const FOUR_TIER_MODELS = new Set([
-	"gemini-4-hydrogen",
-	"gemini-4-neon",
-	"gemini-helium",
-]);
+export const AGY_PROVIDER_ID = "antigravity";
+export const AGY_API: Api = "antigravity-acp";
+export const AGY_BASE_URL = "http://127.0.0.1/antigravity";
 
 const AGY_SUPPRESSED_CORE_TOOLS = new Set(["web_search"]);
 
@@ -126,28 +131,229 @@ export function decideAcpPermission(params: Record<string, any>): AcpPermissionO
 
 /**
  * Maps a clean Pi base model ID (`gemini-4-hydrogen`) + Pi thinking/effort level
- * (`low` | `medium` | `high` | `xhigh`) to Antigravity ACP's concrete `modelId`
- * (`gemini-4-hydrogen-low`).
+ * to Antigravity ACP's concrete `modelId` (`gemini-4-hydrogen-low`) using the
+ * model's dynamically discovered `thinkingLevelMap`.
  */
-export function resolveAgyModelId(baseModelId: string, reasoning?: string): string {
-	if (THREE_TIER_MODELS.has(baseModelId)) {
-		let effort: "low" | "medium" | "high" = "medium";
-		if (reasoning === "low" || reasoning === "minimal") effort = "low";
-		else if (reasoning === "medium") effort = "medium";
-		else if (reasoning === "high" || reasoning === "xhigh" || reasoning === "max") effort = "high";
-		return `${baseModelId}-${effort}`;
+export function resolveAgyModelId(
+	baseModelId: string,
+	reasoning?: string,
+	thinkingLevelMap?: ThinkingLevelMap,
+): string {
+	const supported = extractSupportedEffortTiers(thinkingLevelMap);
+	if (supported.length === 0) {
+		return baseModelId;
 	}
 
-	if (FOUR_TIER_MODELS.has(baseModelId)) {
-		let effort: "low" | "medium" | "high" | "xhigh" = "high";
-		if (reasoning === "low" || reasoning === "minimal") effort = "low";
-		else if (reasoning === "medium") effort = "medium";
-		else if (reasoning === "high") effort = "high";
-		else if (reasoning === "xhigh" || reasoning === "max") effort = "xhigh";
-		return `${baseModelId}-${effort}`;
+	if (reasoning) {
+		const mapped = thinkingLevelMap?.[reasoning as keyof ThinkingLevelMap];
+		if (typeof mapped === "string" && supported.includes(mapped as EffortTier)) {
+			return `${baseModelId}-${mapped}`;
+		}
+		if (reasoning === "minimal") {
+			return `${baseModelId}-${supported[0]!}`;
+		}
+		if (reasoning === "xhigh" || reasoning === "max") {
+			return `${baseModelId}-${supported[supported.length - 1]!}`;
+		}
 	}
 
-	return baseModelId;
+	let fallback: EffortTier;
+	if (supported.includes("xhigh") && supported.includes("high")) {
+		fallback = "high";
+	} else if (supported.includes("medium")) {
+		fallback = "medium";
+	} else if (supported.includes("high")) {
+		fallback = "high";
+	} else {
+		fallback = supported[supported.length - 1]!;
+	}
+	return `${baseModelId}-${fallback}`;
+}
+
+export async function discoverAgyModels(
+	agyBin: string,
+	signal?: AbortSignal,
+	options?: Partial<CatalogBuildOptions> & { timeoutMs?: number },
+): Promise<DiscoveredCatalog> {
+	if (signal?.aborted) {
+		throw new Error("Antigravity model discovery aborted");
+	}
+	const timeoutMs = options?.timeoutMs ?? DISCOVERY_TIMEOUT_MS;
+	const deadline = Date.now() + timeoutMs;
+	const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-acp-discover-"));
+	let proc: ChildProcessWithoutNullStreams | null = null;
+	let rl: readline.Interface | null = null;
+
+	try {
+		const args = [
+			"acp",
+			"--include-default-customizations=false",
+			`--gemini-dir=${sandboxDir}`,
+		];
+		const isJsScript = agyBin.endsWith(".mjs") || agyBin.endsWith(".js");
+		const spawnCmd = isJsScript ? process.env.NODE_BIN || "node" : agyBin;
+		const spawnArgs = isJsScript ? [agyBin, ...args] : args;
+
+		const child = spawn(spawnCmd, spawnArgs, {
+			cwd: sandboxDir,
+			stdio: ["pipe", "pipe", "pipe"],
+			env: buildSubprocessEnv(),
+		});
+		proc = child;
+
+		let stderrTail = "";
+		const pending = new Map<number, PendingRpc>();
+
+		const rejectAll = (err: Error) => {
+			for (const entry of pending.values()) {
+				entry.reject(err);
+			}
+			pending.clear();
+		};
+
+		const sendRpc = (id: number, method: string, params: unknown): Promise<any> =>
+			new Promise((resolve, reject) => {
+				if (signal?.aborted) {
+					reject(new Error("Antigravity model discovery aborted"));
+					return;
+				}
+				const remainingMs = deadline - Date.now();
+				if (remainingMs <= 0) {
+					reject(new Error(`agy acp ${method} timed out after ${timeoutMs}ms`));
+					return;
+				}
+				const timer = setTimeout(() => {
+					signal?.removeEventListener("abort", onAbort);
+					if (pending.delete(id)) {
+						reject(new Error(`agy acp ${method} timed out after ${timeoutMs}ms`));
+					}
+				}, remainingMs);
+				const onAbort = () => {
+					clearTimeout(timer);
+					if (pending.delete(id)) {
+						reject(new Error("Antigravity model discovery aborted"));
+					}
+				};
+				signal?.addEventListener("abort", onAbort, { once: true });
+				pending.set(id, {
+					resolve: (value) => {
+						clearTimeout(timer);
+						signal?.removeEventListener("abort", onAbort);
+						resolve(value);
+					},
+					reject: (err) => {
+						clearTimeout(timer);
+						signal?.removeEventListener("abort", onAbort);
+						reject(err);
+					},
+				});
+				try {
+					child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+				} catch (err) {
+					clearTimeout(timer);
+					signal?.removeEventListener("abort", onAbort);
+					pending.delete(id);
+					reject(err instanceof Error ? err : new Error(String(err)));
+				}
+			});
+
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+		});
+
+		rl = readline.createInterface({ input: child.stdout });
+		rl.on("line", (line) => {
+			const trimmed = line.trim();
+			if (!trimmed) return;
+			let msg: any;
+			try {
+				msg = JSON.parse(trimmed);
+			} catch {
+				return;
+			}
+			if (!msg || typeof msg !== "object") return;
+			if (typeof msg.method === "string") {
+				if (msg.id !== undefined) {
+					const reply =
+						msg.method === "session/request_permission"
+							? { jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } }
+							: {
+									jsonrpc: "2.0",
+									id: msg.id,
+									error: { code: -32601, message: `Unsupported ACP client callback: ${msg.method}` },
+								};
+					try {
+						child.stdin.write(`${JSON.stringify(reply)}\n`);
+					} catch {
+						// ignore write failure during shutdown
+					}
+				}
+				return;
+			}
+			if (msg.id !== undefined && pending.has(Number(msg.id))) {
+				const entry = pending.get(Number(msg.id))!;
+				pending.delete(Number(msg.id));
+				if (msg.error) {
+					entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+				} else {
+					entry.resolve(msg.result);
+				}
+			}
+		});
+
+		child.on("error", (err) => {
+			rejectAll(
+				new Error(
+					`agy acp discovery error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				),
+			);
+		});
+		child.stdin.on("error", (err) => {
+			rejectAll(
+				new Error(
+					`agy acp discovery stdin error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				),
+			);
+		});
+		child.on("exit", (code, sig) => {
+			rejectAll(
+				new Error(
+					`agy acp discovery exited (code=${code}, signal=${sig})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				),
+			);
+		});
+
+		await sendRpc(1, "initialize", {
+			protocolVersion: 1,
+			clientCapabilities: {},
+			clientInfo: { name: "pi-core-agy-bridge", version: "0.1.1" },
+		});
+		const created = await sendRpc(2, "session/new", {
+			cwd: sandboxDir,
+			mcpServers: [],
+		});
+		const catalog = normalizeAgyCatalog(created, {
+			providerId: options?.providerId ?? AGY_PROVIDER_ID,
+			api: options?.api ?? AGY_API,
+			baseUrl: options?.baseUrl ?? AGY_BASE_URL,
+		});
+		if (catalog.models.length === 0) {
+			throw new Error("Antigravity model discovery returned no models");
+		}
+		return catalog;
+	} finally {
+		rl?.close();
+		try {
+			proc?.kill("SIGKILL");
+		} catch {
+			// ignore
+		}
+		try {
+			fs.rmSync(sandboxDir, { recursive: true, force: true });
+		} catch {
+			// ignore
+		}
+	}
 }
 
 class AgyAcpWarmSession {
@@ -457,6 +663,7 @@ class AgyAcpWarmSession {
 		} catch {
 			return;
 		}
+		if (!msg || typeof msg !== "object") return;
 
 		if (typeof msg.method === "string" && msg.id !== undefined) {
 			this.handleIncomingAcpRequest(msg.id, msg.method, msg.params ?? {});
@@ -671,7 +878,11 @@ export class AgySubDriver {
 		const hostContext = extractAgyHostContext(context.messages);
 		const transcript = collapseSystemMessages(context);
 		const tools = getCurrentTools(transcript.messages);
-		const targetAgyModelId = resolveAgyModelId(model.id, options?.reasoning);
+		const targetAgyModelId = resolveAgyModelId(
+			model.id,
+			options?.reasoning,
+			model.thinkingLevelMap,
+		);
 
 		(async () => {
 			const output: AssistantMessage = {

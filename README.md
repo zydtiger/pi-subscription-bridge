@@ -34,15 +34,26 @@ Run `/reload` in an active Pi session, or load a local checkout directly:
 pi -e ./src/index.ts
 ```
 
-## Registered providers and models
+## Registered providers and dynamic discovery
 
-Providers are registered automatically when their CLI binary is resolved:
+Providers are registered as native Pi `Provider` instances whenever their CLI
+binary resolves:
 
-| Provider | CLI | Models | Reasoning / effort tiers |
+| Provider | CLI | Model discovery | Effort / thinking tiers |
 | --- | --- | --- | --- |
-| `antigravity` | `agy` | `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-helium` | `low`, `medium`, `high`, `xhigh` |
-| `antigravity` | `agy` | `gemini-4-carbon` | `low`, `medium`, `high` |
-| `claude-code` | `claude` | `claude-opus-5-5`, `claude-sonnet-5-5` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `antigravity` | `agy` | Dynamic via `agy acp` `session/new` (`availableModels` + `configOptions`) | Derived per model from discovered effort-suffixed variants |
+| `claude-code` | `claude` | Dynamic via `claude` stream-JSON `control_request` (`initialize`) | Derived per model from `supportedEffortLevels` (`supportsEffort` / `supportsAdaptiveThinking`) |
+
+- Exact model IDs (e.g., `gemini-4-neon`, `claude-opus-5-5`) are registered
+  directly—no versioned model list is hardcoded in the extension.
+- Discovered catalogs are persisted in Pi's model store for offline startup and
+  re-probed automatically on forced refresh, TTL expiry (6 hours), or binary
+  realpath change.
+- Because neither CLI protocol reports numeric token limits during discovery,
+  `contextWindow` and `maxTokens` use model-family defaults (`gemini-*`:
+  1,048,576 / 65,536; modern `claude-*`: 1,000,000 / 128,000; legacy Claude
+  3/4.0–4.5: 200,000 / 64,000) and compose with Pi's `~/.pi/agent/models.json`
+  `modelOverrides` for per-model overrides.
 
 ## Configuration
 

@@ -36,14 +36,22 @@ All control calls use newline-delimited JSON-RPC 2.0 over stdin/stdout with a
    effort changes on a warm session, `session/set_model` switches in place
    without respawning.
 
-### Model and effort mapping (`resolveAgyModelId`)
+### Model discovery and effort mapping (`discoverAgyModels`, `resolveAgyModelId`)
 
-| Base Pi model ID | Effort tiers | Mapping |
-| --- | --- | --- |
-| `gemini-4-carbon` | 3-tier | `minimal`/`low` -> `-low`; `medium`/default -> `-medium`; `high`/`xhigh`/`max` -> `-high` |
-| `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-helium` | 4-tier | `minimal`/`low` -> `-low`; `medium` -> `-medium`; `high`/default -> `-high`; `xhigh`/`max` -> `-xhigh` |
+`discoverAgyModels` runs a short-lived sandboxed `agy acp` `initialize` +
+`session/new` probe (with `mcpServers: []`), then normalizes `availableModels`
+and optional `configOptions` (`category === "model"`) via `normalizeAgyCatalog`:
 
-Unknown model IDs pass through unchanged.
+- Concrete variants ending in `-minimal`, `-low`, `-medium`, `-high`, `-xhigh`,
+  or `-max` are grouped onto their base model ID and populate that model's
+  `thinkingLevelMap`.
+- Models without effort-suffixed variants (e.g., orchestrator models) remain
+  exact base IDs with `reasoning: false`.
+- `resolveAgyModelId(baseModelId, reasoning, thinkingLevelMap)` maps a Pi
+  reasoning level using the discovered `thinkingLevelMap` (clamping `minimal`
+  to the lowest supported tier, `xhigh`/`max` to the highest, and defaulting to
+  `high` for 4-tier or `medium` for 3-tier models). Models without a
+  `thinkingLevelMap` pass through unchanged.
 
 ### Permission gating (`decideAcpPermission`)
 
@@ -81,12 +89,27 @@ scripts, used by tests and JS entry points) with:
 - `--mcp-config <json> --strict-mcp-config` (registers only the `core` HTTP MCP
   server)
 - `--setting-sources "" --disable-slash-commands --permission-mode bypassPermissions`
-- `--model <modelId> --effort <effort> --system-prompt <corePrompt>`
+- `--model <modelId> [--effort <effort>] --system-prompt <corePrompt>` (`--effort`
+  is omitted for non-reasoning models without effort tiers when no `reasoning`
+  option is passed)
 
-### Effort mapping (`resolveClaudeEffort`)
+### Model discovery and effort mapping (`discoverClaudeModels`, `resolveClaudeEffort`)
 
-`low`, `medium`, `high`, `xhigh`, and `max` pass through unchanged; `minimal`
-maps to `low`; `undefined` or unknown values default to `high`.
+`discoverClaudeModels` spawns a short-lived `claude -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --setting-sources "" --disable-slash-commands`
+process, sends `{"type":"control_request","request_id":"pi-discover","request":{"subtype":"initialize"}}`,
+and normalizes `response.response.models` via `normalizeClaudeCatalog`:
+
+- Entries are deduplicated by their exact `resolvedModel` ID (never registering
+  bare aliases such as `default`, `opus`, or `sonnet` as model IDs); the
+  `default` entry's `resolvedModel` sets `defaultModelId`.
+- `thinkingLevelMap` and `reasoning` are derived from `supportedEffortLevels`,
+  `supportsEffort`, and `supportsAdaptiveThinking` (never exposing an `off`
+  tier, since `claude --effort` only accepts `low`/`medium`/`high`/`xhigh`/`max`).
+- `resolveClaudeEffort(reasoning, thinkingLevelMap)` clamps to the discovered
+  `thinkingLevelMap` when present, or falls back to passing through
+  `low`/`medium`/`high`/`xhigh`/`max` (`minimal` -> `low`, default -> `high`).
+  For non-reasoning models without effort tiers and no explicit `reasoning`
+  option, `ClaudeSubDriver` omits `--effort`.
 
 ### Output parsing and deduplication
 
