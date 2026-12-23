@@ -126,6 +126,14 @@ describe("extension provider registration", () => {
 				const { pi, providers, handlers } = createMockPi();
 				registerExtension(pi as any);
 				assert.deepEqual([...providers.keys()].sort(), ["antigravity", "claude-code"]);
+				const claudeModels = (providers.get("claude-code") as { models: Array<{ id: string; contextWindow: number }> }).models;
+				assert.deepEqual(
+					claudeModels.map((m) => [m.id, m.contextWindow]),
+					[
+						["claude-opus-5-5", 1000000],
+						["claude-sonnet-5-5", 1000000],
+					],
+				);
 				assert.equal(handlers.get("session_shutdown")?.length, 1);
 				await handlers.get("session_shutdown")![0]!();
 			});

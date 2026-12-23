@@ -160,7 +160,7 @@ export default function (pi: ExtensionAPI): void {
 					thinkingLevelMap: CLAUDE_FIVE_TIER_EFFORTS,
 					input: ["text"],
 					cost: ZERO_COST,
-					contextWindow: 200000,
+					contextWindow: 1000000,
 					maxTokens: 64000,
 				},
 				{
@@ -170,7 +170,7 @@ export default function (pi: ExtensionAPI): void {
 					thinkingLevelMap: CLAUDE_FIVE_TIER_EFFORTS,
 					input: ["text"],
 					cost: ZERO_COST,
-					contextWindow: 200000,
+					contextWindow: 1000000,
 					maxTokens: 64000,
 				},
 			] as any,
