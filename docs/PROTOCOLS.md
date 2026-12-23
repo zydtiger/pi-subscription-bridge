@@ -23,7 +23,7 @@
 All control calls use newline-delimited JSON-RPC 2.0 over stdin/stdout with a
 30-second handshake timeout (`HANDSHAKE_TIMEOUT_MS`) and `AbortSignal` support:
 
-1. `initialize` (`protocolVersion: 1`, `clientInfo: { name: "pi-core-agy-bridge", version: "0.1.1" }`).
+1. `initialize` (`protocolVersion: 1`, `clientInfo: { name: "pi-core-agy-bridge", version: "0.2.0" }`).
 2. `session/new` with `cwd: sandboxDir`, the single HTTP MCP server `core`
    (excluding Pi's `web_search` via `filterAgyCoreTools` so Antigravity uses
    its built-in `search_web`, while retaining `web_fetch` and all workspace
