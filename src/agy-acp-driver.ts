@@ -331,7 +331,7 @@ export async function discoverAgyModels(
 		await sendRpc(1, "initialize", {
 			protocolVersion: 1,
 			clientCapabilities: {},
-			clientInfo: { name: "pi-core-agy-bridge", version: "0.2.0" },
+			clientInfo: { name: "pi-core-agy-bridge", version: "0.2.1" },
 		});
 		const created = await sendRpc(2, "session/new", {
 			cwd: sandboxDir,
@@ -530,7 +530,7 @@ class AgyAcpWarmSession {
 			{
 				protocolVersion: 1,
 				clientCapabilities: {},
-				clientInfo: { name: "pi-core-agy-bridge", version: "0.2.0" },
+				clientInfo: { name: "pi-core-agy-bridge", version: "0.2.1" },
 			},
 			{ signal, timeoutMs: this.handshakeTimeoutMs },
 		);

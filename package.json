@@ -1,6 +1,6 @@
 {
   "name": "@zydtiger/pi-subscription-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Use Antigravity and Claude Code CLI subscriptions as Pi providers with native Pi tool execution.",
   "type": "module",
   "license": "MIT",
