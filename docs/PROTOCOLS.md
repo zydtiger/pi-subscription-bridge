@@ -1,0 +1,99 @@
+# Driver protocols
+
+## Antigravity ACP (`src/agy-acp-driver.ts`)
+
+### Process and sandbox setup
+
+`AgyAcpWarmSession` spawns:
+
+```text
+<agyBin> acp --include-default-customizations=false --gemini-dir=<sandboxDir>
+```
+
+- `sandboxDir` is a per-process `mkdtempSync` directory (`pi-agy-acp-sandbox-*`)
+  used as both `--gemini-dir` and `cwd` so the child cannot inherit workspace
+  state or user customizations.
+- `resetProcess()` and `disposeSync()` kill the child and synchronously remove
+  `sandboxDir`.
+- Each process gets an incrementing `sessionGeneration` counter so late stdout,
+  exit, or RPC callbacks from a replaced process are ignored.
+
+### Handshake and model switching
+
+All control calls use newline-delimited JSON-RPC 2.0 over stdin/stdout with a
+30-second handshake timeout (`HANDSHAKE_TIMEOUT_MS`) and `AbortSignal` support:
+
+1. `initialize` (`protocolVersion: 1`, `clientInfo: { name: "pi-core-agy-bridge", version: "0.1.0" }`).
+2. `session/new` with `cwd: sandboxDir`, the single HTTP MCP server `core`, and
+   `_meta.antigravity.systemPrompt.append` containing the routing directive,
+   host `process.cwd()`, compact tool signatures, and filtered Pi host context
+   from `extractAgyHostContext` (`cwd`, `project_context`, `skills`, custom
+   sections, and extra system text — excluding Pi's conflicting `preamble`,
+   `tools`, `rules`, `docs`, and `model` sections).
+3. `session/set_model` with the resolved model ID. When only the model or
+   effort changes on a warm session, `session/set_model` switches in place
+   without respawning.
+
+### Model and effort mapping (`resolveAgyModelId`)
+
+| Base Pi model ID | Effort tiers | Mapping |
+| --- | --- | --- |
+| `gemini-4-carbon` | 3-tier | `minimal`/`low` -> `-low`; `medium`/default -> `-medium`; `high`/`xhigh`/`max` -> `-high` |
+| `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-helium` | 4-tier | `minimal`/`low` -> `-low`; `medium` -> `-medium`; `high`/default -> `-high`; `xhigh`/`max` -> `-xhigh` |
+
+Unknown model IDs pass through unchanged.
+
+### Permission gating (`decideAcpPermission`)
+
+Incoming `session/request_permission` callbacks from `agy` are decided strictly:
+
+- **Allowed**: `call_mcp_tool` with `ServerName === "core"`, or `read_file`
+  targeting a clean absolute `/mcp/core/<name>.json` schema path (rejecting
+  relative paths, `..` traversal segments, NUL bytes, nested subdirectories,
+  bare `.json`, and non-JSON files).
+- **Denied**: all other tools (`run_command`, `edit_file`, `write_file`, other
+  MCP servers). Returns a reject/deny option if offered, or `{ outcome: "cancelled" }`
+  when only allow options exist (never falls back to an allow option).
+
+### Streaming and usage
+
+- `session/update` notifications with `agent_thought_chunk` and
+  `agent_message_chunk` feed thinking and text deltas.
+- `session/prompt` resolution delivers `turn_done`. ACP's `outputTokens`
+  already includes `thoughtTokens`, so `output` uses `usage.outputTokens`
+  directly without adding `thoughtTokens`.
+
+## Claude Code stream-JSON (`src/claude-driver.ts`)
+
+### Process launch
+
+`ClaudeWarmSession` spawns `<claudeBin>` (or `node <claudeBin>` for `.js`/`.mjs`
+scripts, used by tests and JS entry points) with:
+
+- `-p --input-format stream-json --output-format stream-json --verbose`
+- `--include-partial-messages --no-session-persistence`
+- `--tools ""` (disables all built-in Claude tools)
+- `--mcp-config <json> --strict-mcp-config` (registers only the `core` HTTP MCP
+  server)
+- `--setting-sources "" --disable-slash-commands --permission-mode bypassPermissions`
+- `--model <modelId> --effort <effort> --system-prompt <corePrompt>`
+
+### Effort mapping (`resolveClaudeEffort`)
+
+`low`, `medium`, `high`, `xhigh`, and `max` pass through unchanged; `minimal`
+maps to `low`; `undefined` or unknown values default to `high`.
+
+### Output parsing and deduplication
+
+- Prompts are written as `{"type":"user","message":{"role":"user","content":...}}\n`.
+- `stream_event` frames (`message_start`, `content_block_delta` with
+  `thinking_delta`/`text_delta`) drive real-time streaming and set per-message
+  `sawPartialThinkingInStep` / `sawPartialTextInStep` flags.
+- Subsequent `assistant` summary frames skip thinking/text blocks already
+  streamed as partials for the same `message.id`, reset partial flags when a
+  new `message.id` arrives without `message_start`, and count `tool_use` blocks
+  across split frames. Once `stop_reason !== null`, the total count is passed
+  to `bridge.setExpectedToolBatchSize(totalToolUses)` for immediate batch flush.
+- `result` frames deliver `turn_done` (or `error` when `is_error` is true) with
+  token usage (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
+  `cache_creation_input_tokens`).

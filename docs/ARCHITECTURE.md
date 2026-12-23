@@ -1,0 +1,100 @@
+# Architecture
+
+## Module boundaries
+
+```text
+src/index.ts               Binary resolution, Pi provider registration, lifecycle hooks
+src/agy-acp-driver.ts      Warm `agy acp` JSON-RPC 2.0 session and `AgySubDriver`
+src/claude-driver.ts       Warm `claude -p` stream-JSON session and `ClaudeSubDriver`
+src/mcp-bridge.ts          Loopback HTTP Streamable MCP coroutine server + env scrubber
+src/stream-emitter.ts      Balanced Pi `AssistantMessageEventStream` block state machine
+src/transcript-sync.ts     Prefix fingerprinting, delta prompts, tool-result matching
+```
+
+Dependency direction is strictly downward:
+
+- `index.ts` -> drivers
+- drivers -> `mcp-bridge.ts`, `stream-emitter.ts`, `transcript-sync.ts`
+- `stream-emitter.ts` -> `mcp-bridge.ts` (type-only `SuspendedMcpCall`)
+- `mcp-bridge.ts` and `transcript-sync.ts` have no internal module imports
+
+## Binary resolution and registration
+
+`src/index.ts` resolves each provider binary via `resolveRunnerBinary`:
+
+1. If `PI_AGY_SUB_BIN` / `PI_CLAUDE_SUB_BIN` is set to `"off"` or `"0"`
+   (case-insensitive, trimmed), the provider is skipped even if the binary
+   exists on `PATH`.
+2. If set to any other non-empty string, that trimmed path is used directly.
+3. If unset or blank, `findOnPath` searches `process.env.PATH` for an executable
+   regular file (`statSync().isFile()` and `X_OK`).
+
+Providers are registered only when a binary resolves. When at least one driver
+is created, `index.ts` binds:
+
+- `message_end` and `turn_end` -> `driver.syncFinalizedAssistantMessage(msg)`
+- `session_shutdown` -> removes the `process` `exit` listener and awaits
+  `driver.dispose()`
+- `process.once("exit")` -> calls `driver.disposeSync()` for best-effort child
+  termination and sandbox directory cleanup
+
+## Coroutine tool loop
+
+Pi drives execution via `streamSimple(model, context, options)`, expecting each
+invocation to return one `AssistantMessageEventStream` ending in `toolUse`,
+`stop`, `length`, `aborted`, or `error`. Child CLIs instead run an internal
+agent loop that sends MCP `tools/call` HTTP requests and waits for responses.
+
+The bridge turns those two models into a coroutine pair:
+
+1. On a prompt turn, the driver sends the prompt delta to the child CLI and
+   awaits `bridge.waitForNextStep(signal)`.
+2. When the child sends one or more MCP `tools/call` HTTP requests,
+   `CoroutineMcpBridge` holds the HTTP `ServerResponse` objects open and yields
+   `{ kind: "tool_calls", calls }`.
+3. The driver stores `suspendedCalls`, emits Pi `toolcall_*` events via
+   `StreamBlockEmitter`, and ends the stream with `stopReason: "toolUse"`.
+4. Pi runs its own tools and calls `streamSimple` again with trailing
+   `toolResult` messages.
+5. `matchTrailingToolResults` matches every suspended `callId` regardless of
+   result ordering. On a full match, the driver resolves each held HTTP response
+   with the tool output and calls `bridge.waitForNextStep(signal)` again.
+6. When the child finishes the turn, the bridge yields `{ kind: "turn_done" }`
+   and the driver records the synced prefix and ends the stream.
+
+## Warm-session invariants and transcript sync
+
+Reusing a warm subprocess avoids cold-start latency and preserves provider-side
+KV cache across turns. A driver resets (`resetProcess()`) and respawns whenever
+any invariant breaks:
+
+- Active tool catalog signature changes (name, description, or schema).
+- Host context (`agy`) or system prompt, model, or effort (`claude`) changes.
+- Trailing `toolResult` messages do not match pending `suspendedCalls`.
+- `SyncedPrefixTracker.isSynced(nonSystem)` detects a modified or truncated
+  prefix (user edit, rewind, compaction, or provider switch).
+- Any abort signal, process exit, stdin error, or protocol error occurs.
+
+### Finalized-message tolerance
+
+Other Pi extensions may reformat an assistant message in place during
+`message_end` or `turn_end`. `SyncedPrefixTracker` stores the SHA-256
+fingerprint of the prior prefix (`priorFingerprint`), the full prefix, and
+identity metadata (`timestamp`, `provider`, `model`) for the last assistant
+message. `syncFinalizedAssistantMessage` updates `lastAssistantFingerprint` for
+that matching message so formatting extensions do not force a cold respawn,
+while edits to any earlier message or transcript length mismatch still trigger
+a full reset.
+
+## Stream emission invariants
+
+`StreamBlockEmitter` guarantees balanced Pi stream events:
+
+- `start` is emitted at most once per turn.
+- Empty thinking/text deltas are ignored.
+- Switching between `thinking` and `text` closes the active block (`*_end`)
+  before opening the next (`*_start`).
+- `emitToolCalls` closes any active thinking/text block before emitting
+  `toolcall_start`, `toolcall_delta`, and `toolcall_end` triples.
+- Stale buffered deltas accumulated while detached between turns are cleared
+  before attaching the next turn's emitter.

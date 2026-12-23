@@ -1,0 +1,818 @@
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import {
+	type Api,
+	type AssistantMessage,
+	type AssistantMessageEventStream,
+	calculateCost,
+	collapseSystemMessages,
+	createAssistantMessageEventStream,
+	getCurrentTools,
+	type Model,
+	type SimpleStreamOptions,
+	type Tool,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import {
+	buildSubprocessEnv,
+	CoroutineMcpBridge,
+	type SuspendedMcpCall,
+} from "./mcp-bridge.ts";
+import { type LiveDeltaSink, StreamBlockEmitter } from "./stream-emitter.ts";
+import {
+	buildTurnPromptDelta,
+	extractAgyHostContext,
+	extractToolResultBlocks,
+	matchTrailingToolResults,
+	SyncedPrefixTracker,
+} from "./transcript-sync.ts";
+
+interface PendingRpc {
+	resolve: (result: any) => void;
+	reject: (err: Error) => void;
+}
+
+const HANDSHAKE_TIMEOUT_MS = 30_000;
+
+const THREE_TIER_MODELS = new Set(["gemini-4-carbon"]);
+
+const FOUR_TIER_MODELS = new Set([
+	"gemini-4-hydrogen",
+	"gemini-4-neon",
+	"gemini-helium",
+]);
+
+export type AcpPermissionOutcome =
+	| { outcome: "selected"; optionId: string }
+	| { outcome: "cancelled" };
+
+function computeToolsSignature(tools: Tool[]): string {
+	return JSON.stringify(
+		tools.map((t) => ({
+			name: t.name,
+			description: t.description ?? "",
+			parameters: t.parameters ?? null,
+		})),
+	);
+}
+
+function isPermittedCoreMcpSchemaRead(rawPath: unknown): boolean {
+	if (typeof rawPath !== "string" || !rawPath || rawPath.includes("\0")) {
+		return false;
+	}
+	const slashPath = rawPath.replace(/\\/g, "/");
+	if (!slashPath.startsWith("/")) {
+		return false;
+	}
+	const rawSegments = slashPath.split("/");
+	if (rawSegments.includes("..")) {
+		return false;
+	}
+	const normalized = path.posix.normalize(slashPath);
+	const dir = path.posix.dirname(normalized);
+	const base = path.posix.basename(normalized);
+	const inCoreDir = dir === "/mcp/core" || dir.endsWith("/mcp/core");
+	return inCoreDir && base.endsWith(".json") && base.length > ".json".length;
+}
+
+export function decideAcpPermission(params: Record<string, any>): AcpPermissionOutcome {
+	const toolCall = params.toolCall ?? {};
+	const toolName = String(toolCall.name ?? "");
+	const args =
+		toolCall.args && typeof toolCall.args === "object"
+			? (toolCall.args as Record<string, unknown>)
+			: {};
+	const serverName = String(args.ServerName ?? "");
+	const options: Array<{ optionId: string; kind?: string }> = Array.isArray(params.options)
+		? params.options
+		: [];
+
+	const isCoreMcp = toolName === "call_mcp_tool" && serverName === "core";
+	const isCoreSchemaRead =
+		toolName === "read_file" && isPermittedCoreMcpSchemaRead(args.Path ?? args.path);
+	const permitted = isCoreMcp || isCoreSchemaRead;
+
+	const findOption = (keyword: string) =>
+		options.find(
+			(o) =>
+				String(o.kind ?? "")
+					.toLowerCase()
+					.includes(keyword) ||
+				String(o.optionId ?? "")
+					.toLowerCase()
+					.includes(keyword),
+		)?.optionId;
+
+	if (permitted) {
+		const chosen = findOption("allow") ?? options[0]?.optionId ?? "allow";
+		return { outcome: "selected", optionId: chosen };
+	}
+
+	const rejectOption = findOption("reject") ?? findOption("deny");
+	return rejectOption
+		? { outcome: "selected", optionId: rejectOption }
+		: { outcome: "cancelled" };
+}
+
+/**
+ * Maps a clean Pi base model ID (`gemini-4-hydrogen`) + Pi thinking/effort level
+ * (`low` | `medium` | `high` | `xhigh`) to Antigravity ACP's concrete `modelId`
+ * (`gemini-4-hydrogen-low`).
+ */
+export function resolveAgyModelId(baseModelId: string, reasoning?: string): string {
+	if (THREE_TIER_MODELS.has(baseModelId)) {
+		let effort: "low" | "medium" | "high" = "medium";
+		if (reasoning === "low" || reasoning === "minimal") effort = "low";
+		else if (reasoning === "medium") effort = "medium";
+		else if (reasoning === "high" || reasoning === "xhigh" || reasoning === "max") effort = "high";
+		return `${baseModelId}-${effort}`;
+	}
+
+	if (FOUR_TIER_MODELS.has(baseModelId)) {
+		let effort: "low" | "medium" | "high" | "xhigh" = "high";
+		if (reasoning === "low" || reasoning === "minimal") effort = "low";
+		else if (reasoning === "medium") effort = "medium";
+		else if (reasoning === "high") effort = "high";
+		else if (reasoning === "xhigh" || reasoning === "max") effort = "xhigh";
+		return `${baseModelId}-${effort}`;
+	}
+
+	return baseModelId;
+}
+
+class AgyAcpWarmSession {
+	private proc: ChildProcessWithoutNullStreams | null = null;
+	private bridge = new CoroutineMcpBridge({ coalesceMs: 75 });
+	private sessionGeneration = 0;
+	private sandboxDir: string | null = null;
+	private sessionId = "";
+	private currentAgyModelId = "";
+	private currentHostContext = "";
+	private activeToolsSignature = "";
+	private rpcSeq = 0;
+	private pendingRpcs = new Map<number, PendingRpc>();
+
+	public syncedPrefix = new SyncedPrefixTracker();
+	public suspendedCalls: SuspendedMcpCall[] = [];
+	public handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS;
+
+	private onActiveProcessError: ((message: string, clearProc: boolean) => void) | null = null;
+	private deltaSink: LiveDeltaSink | null = null;
+	private bufferedDeltas: Array<{ kind: "thinking" | "text"; delta: string }> = [];
+
+	private readonly defaultAgyBin: string;
+
+	constructor(defaultAgyBin: string) {
+		this.defaultAgyBin = defaultAgyBin;
+	}
+
+	attachDeltaSink(sink: LiveDeltaSink | null): void {
+		this.deltaSink = sink;
+		if (sink && this.bufferedDeltas.length > 0) {
+			const pending = this.bufferedDeltas.splice(0, this.bufferedDeltas.length);
+			for (const item of pending) {
+				if (item.kind === "thinking") sink.onThinkingDelta(item.delta);
+				else sink.onTextDelta(item.delta);
+			}
+		}
+	}
+
+	private pushDelta(kind: "thinking" | "text", delta: string): void {
+		if (!delta) return;
+		if (this.deltaSink) {
+			if (kind === "thinking") this.deltaSink.onThinkingDelta(delta);
+			else this.deltaSink.onTextDelta(delta);
+		} else {
+			this.bufferedDeltas.push({ kind, delta });
+		}
+	}
+
+	async ensureSession(
+		targetAgyModelId: string,
+		hostContext: string,
+		tools: Tool[],
+		signal?: AbortSignal,
+	): Promise<CoroutineMcpBridge> {
+		if (signal?.aborted) {
+			throw new Error("Request was aborted");
+		}
+		this.bridge.setTools(tools);
+		const mcpUrl = await this.bridge.start();
+		if (signal?.aborted) {
+			throw new Error("Request was aborted");
+		}
+		const toolsSignature = computeToolsSignature(tools);
+
+		if (
+			this.proc &&
+			this.proc.exitCode === null &&
+			this.sessionId &&
+			this.currentHostContext === hostContext &&
+			this.activeToolsSignature === toolsSignature
+		) {
+			if (this.currentAgyModelId !== targetAgyModelId) {
+				await this.sendRpc(
+					"session/set_model",
+					{
+						sessionId: this.sessionId,
+						modelId: targetAgyModelId,
+					},
+					{ signal, timeoutMs: this.handshakeTimeoutMs },
+				);
+				this.currentAgyModelId = targetAgyModelId;
+			}
+			return this.bridge;
+		}
+
+		await this.resetProcess();
+		if (signal?.aborted) {
+			throw new Error("Request was aborted");
+		}
+		const envBin = process.env.PI_AGY_SUB_BIN?.trim();
+		if (envBin) {
+			const normalized = envBin.toLowerCase();
+			if (normalized === "off" || normalized === "0") {
+				throw new Error("Antigravity provider is disabled via PI_AGY_SUB_BIN");
+			}
+		}
+		const agyBin = envBin || this.defaultAgyBin;
+
+		const gen = this.sessionGeneration;
+		this.currentHostContext = hostContext;
+		this.activeToolsSignature = toolsSignature;
+		this.sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-acp-sandbox-"));
+		const proc = spawn(
+			agyBin,
+			[
+				"acp",
+				"--include-default-customizations=false",
+				`--gemini-dir=${this.sandboxDir}`,
+			],
+			{
+				cwd: this.sandboxDir,
+				stdio: ["pipe", "pipe", "pipe"],
+				env: buildSubprocessEnv(),
+			},
+		);
+		this.proc = proc;
+
+		let stderrTail = "";
+		let outcomeDelivered = false;
+		const failActiveProcess = (message: string, clearProc: boolean) => {
+			if (this.sessionGeneration !== gen || this.proc !== proc) return;
+			if (clearProc) {
+				this.proc = null;
+			}
+			const err = new Error(message);
+			this.rejectPendingRpcs(err);
+			if (outcomeDelivered) return;
+			outcomeDelivered = true;
+			this.bridge.deliverOutcome({ kind: "error", message: err.message });
+		};
+		this.onActiveProcessError = failActiveProcess;
+
+		proc.stderr.on("data", (chunk: Buffer) => {
+			stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+		});
+
+		const rl = readline.createInterface({ input: proc.stdout });
+		rl.on("line", (line) => {
+			if (this.sessionGeneration !== gen || this.proc !== proc) return;
+			this.handleStdoutLine(line);
+		});
+
+		proc.on("error", (err) => {
+			failActiveProcess(
+				`agy acp process error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				true,
+			);
+		});
+
+		proc.stdin.on("error", (err) => {
+			failActiveProcess(
+				`agy acp stdin error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				false,
+			);
+		});
+
+		proc.on("exit", (code, sig) => {
+			failActiveProcess(
+				`agy acp exited (code=${String(code)}, signal=${String(sig)})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				true,
+			);
+		});
+
+		await this.sendRpc(
+			"initialize",
+			{
+				protocolVersion: 1,
+				clientCapabilities: {},
+				clientInfo: { name: "pi-core-agy-bridge", version: "0.1.0" },
+			},
+			{ signal, timeoutMs: this.handshakeTimeoutMs },
+		);
+
+		const hostCwd = process.cwd();
+		const toolSummaries = tools
+			.map((t) => {
+				const props = Object.keys(((t.parameters as any)?.properties ?? {}) as object);
+				const req = new Set<string>(
+					Array.isArray((t.parameters as any)?.required) ? (t.parameters as any).required : [],
+				);
+				const sig = props.map((k) => `"${k}"${req.has(k) ? "" : "?"}`).join(", ");
+				return `   - \`ToolName: "${t.name}"\`, \`Arguments: { ${sig} }\``;
+			})
+			.join("\n");
+
+		const routingDirective = [
+			"CRITICAL CORE HARNESS ROUTING RULES:",
+			`1. Your real workspace directory is \`${hostCwd}\`, managed exclusively by the Pi Core Harness.`,
+			"2. Built-in workspace tools (`run_command`, `edit_file`, `write_file`) are FORBIDDEN; only reading `<appDataDir>/mcp/core/*.json` schema files with `read_file` is permitted if needed.",
+			"3. For EVERY workspace action (including loading `SKILL.md` files listed in `<skills>`), call `call_mcp_tool` with `ServerName: \"core\"` using these Pi Core tool signatures:",
+			toolSummaries,
+			hostContext ? `\n${hostContext}` : "",
+		].join("\n");
+
+		const created = await this.sendRpc(
+			"session/new",
+			{
+				cwd: this.sandboxDir,
+				mcpServers: [
+					{
+						type: "http",
+						name: "core",
+						url: mcpUrl,
+						headers: [],
+					},
+				],
+				_meta: {
+					antigravity: {
+						systemPrompt: {
+							append: routingDirective,
+						},
+					},
+				},
+			},
+			{ signal, timeoutMs: this.handshakeTimeoutMs },
+		);
+
+		this.sessionId = String(created?.sessionId ?? "");
+		if (!this.sessionId) {
+			throw new Error("agy acp session/new did not return a sessionId");
+		}
+
+		await this.sendRpc(
+			"session/set_model",
+			{
+				sessionId: this.sessionId,
+				modelId: targetAgyModelId,
+			},
+			{ signal, timeoutMs: this.handshakeTimeoutMs },
+		);
+		this.currentAgyModelId = targetAgyModelId;
+
+		return this.bridge;
+	}
+
+	private sendRaw(payload: unknown): void {
+		if (!this.proc || !this.proc.stdin.writable) {
+			throw new Error("agy acp stdin is not writable");
+		}
+		this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+	}
+
+	private sendRpc(
+		method: string,
+		params: Record<string, unknown>,
+		options?: { signal?: AbortSignal; timeoutMs?: number },
+	): Promise<any> {
+		const signal = options?.signal;
+		if (signal?.aborted) {
+			return Promise.reject(new Error("Request was aborted"));
+		}
+		const id = ++this.rpcSeq;
+		return new Promise((resolve, reject) => {
+			let timer: NodeJS.Timeout | null = null;
+			const cleanup = () => {
+				if (timer) {
+					clearTimeout(timer);
+					timer = null;
+				}
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const settleResolve = (result: any) => {
+				cleanup();
+				resolve(result);
+			};
+			const settleReject = (err: Error) => {
+				cleanup();
+				reject(err);
+			};
+			const onAbort = () => {
+				if (this.pendingRpcs.delete(id)) {
+					settleReject(new Error("Request was aborted"));
+				}
+			};
+
+			this.pendingRpcs.set(id, { resolve: settleResolve, reject: settleReject });
+			signal?.addEventListener("abort", onAbort, { once: true });
+			if (options?.timeoutMs && options.timeoutMs > 0) {
+				timer = setTimeout(() => {
+					if (this.pendingRpcs.delete(id)) {
+						settleReject(
+							new Error(`agy acp RPC "${method}" timed out after ${options.timeoutMs}ms`),
+						);
+					}
+				}, options.timeoutMs);
+			}
+
+			try {
+				this.sendRaw({ jsonrpc: "2.0", id, method, params });
+			} catch (err) {
+				if (this.pendingRpcs.delete(id)) {
+					settleReject(err instanceof Error ? err : new Error(String(err)));
+				}
+			}
+		});
+	}
+
+	private handleStdoutLine(line: string): void {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith("{")) return;
+		let msg: Record<string, any>;
+		try {
+			msg = JSON.parse(trimmed);
+		} catch {
+			return;
+		}
+
+		if (typeof msg.method === "string" && msg.id !== undefined) {
+			this.handleIncomingAcpRequest(msg.id, msg.method, msg.params ?? {});
+			return;
+		}
+
+		if (typeof msg.method === "string") {
+			if (msg.method === "session/update") {
+				const upd = msg.params?.update;
+				const kind = upd?.sessionUpdate;
+				if (kind === "agent_message_chunk" && upd?.content?.type === "text") {
+					this.pushDelta("text", String(upd.content.text ?? ""));
+				} else if (kind === "agent_thought_chunk" && upd?.content?.type === "text") {
+					this.pushDelta("thinking", String(upd.content.text ?? ""));
+				}
+			}
+			return;
+		}
+
+		if (msg.id !== undefined) {
+			const pending = this.pendingRpcs.get(msg.id);
+			if (!pending) return;
+			this.pendingRpcs.delete(msg.id);
+			if (msg.error) {
+				pending.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+			} else {
+				pending.resolve(msg.result);
+			}
+		}
+	}
+
+	private handleIncomingAcpRequest(
+		id: number | string,
+		method: string,
+		params: Record<string, any>,
+	): void {
+		try {
+			if (method === "session/request_permission") {
+				const outcome = decideAcpPermission(params);
+				this.sendRaw({
+					jsonrpc: "2.0",
+					id,
+					result: { outcome },
+				});
+				return;
+			}
+
+			this.sendRaw({
+				jsonrpc: "2.0",
+				id,
+				error: { code: -32601, message: `Unsupported ACP client callback: ${method}` },
+			});
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (this.onActiveProcessError) {
+				this.onActiveProcessError(`agy acp callback write error: ${message}`, false);
+			} else {
+				this.rejectPendingRpcs(new Error(message));
+				this.bridge.deliverOutcome({ kind: "error", message });
+			}
+		}
+	}
+
+	clearDeltaBuffer(): void {
+		this.bufferedDeltas = [];
+	}
+
+	startPromptTurn(promptText: string): void {
+		this.clearDeltaBuffer();
+		const gen = this.sessionGeneration;
+
+		this.sendRpc("session/prompt", {
+			sessionId: this.sessionId,
+			prompt: [{ type: "text", text: promptText }],
+		})
+			.then((res) => {
+				if (this.sessionGeneration !== gen) return;
+				const u = res?.usage ?? {};
+				this.bridge.deliverOutcome({
+					kind: "turn_done",
+					stopReason: res?.stopReason === "max_tokens" ? "length" : "stop",
+					usage: {
+						input: Number(u.inputTokens ?? 0),
+						// ACP `outputTokens` already includes `thoughtTokens` (totalTokens = inputTokens + outputTokens).
+						output: Number(u.outputTokens ?? 0),
+						cacheRead: Number(u.cachedReadTokens ?? 0),
+						cacheWrite: Number(u.cachedWriteTokens ?? 0),
+					},
+				});
+			})
+			.catch((err) => {
+				if (this.sessionGeneration !== gen) return;
+				this.bridge.deliverOutcome({
+					kind: "error",
+					message: err instanceof Error ? err.message : String(err),
+				});
+			});
+	}
+
+	private resolveSuspendedCalls(reason: string): void {
+		const suspended = this.suspendedCalls.splice(0, this.suspendedCalls.length);
+		for (const call of suspended) {
+			call.resolveHttp({
+				content: [{ type: "text", text: reason }],
+				isError: true,
+			});
+		}
+	}
+
+	private rejectPendingRpcs(err: Error): void {
+		if (this.pendingRpcs.size === 0) return;
+		const entries = Array.from(this.pendingRpcs.values());
+		this.pendingRpcs.clear();
+		for (const pending of entries) {
+			pending.reject(err);
+		}
+	}
+
+	private cleanupSandboxDirSync(): void {
+		if (this.sandboxDir) {
+			const dir = this.sandboxDir;
+			this.sandboxDir = null;
+			try {
+				fs.rmSync(dir, { recursive: true, force: true });
+			} catch {
+				// ignore best-effort temp cleanup
+			}
+		}
+	}
+
+	async resetProcess(): Promise<void> {
+		this.sessionGeneration += 1;
+		this.onActiveProcessError = null;
+		this.resolveSuspendedCalls("Session reset");
+		this.rejectPendingRpcs(new Error("AGY ACP session reset"));
+		this.bridge.abortQueuedCalls("AGY ACP session reset");
+		this.sessionId = "";
+		this.currentAgyModelId = "";
+		this.currentHostContext = "";
+		this.activeToolsSignature = "";
+		this.syncedPrefix.reset();
+		this.clearDeltaBuffer();
+
+		if (this.proc) {
+			const p = this.proc;
+			this.proc = null;
+			if (p.pid !== undefined && p.exitCode === null && p.signalCode === null) {
+				p.kill("SIGTERM");
+				await new Promise<void>((resolve) => {
+					const t = setTimeout(() => {
+						p.kill("SIGKILL");
+						resolve();
+					}, 1500);
+					p.once("exit", () => {
+						clearTimeout(t);
+						resolve();
+					});
+				});
+			}
+		}
+
+		this.cleanupSandboxDirSync();
+	}
+
+	disposeSync(): void {
+		this.sessionGeneration += 1;
+		this.onActiveProcessError = null;
+		this.resolveSuspendedCalls("Session reset");
+		this.rejectPendingRpcs(new Error("AGY ACP session disposed"));
+		this.bridge.abortQueuedCalls("AGY ACP session disposed");
+		this.sessionId = "";
+		this.currentAgyModelId = "";
+		this.currentHostContext = "";
+		this.activeToolsSignature = "";
+		this.syncedPrefix.reset();
+		this.clearDeltaBuffer();
+
+		if (this.proc) {
+			const p = this.proc;
+			this.proc = null;
+			if (p.pid !== undefined && p.exitCode === null && p.signalCode === null) {
+				try {
+					p.kill("SIGTERM");
+				} catch {
+					// ignore best-effort exit cleanup
+				}
+			}
+		}
+
+		this.cleanupSandboxDirSync();
+	}
+
+	async dispose(): Promise<void> {
+		await this.resetProcess();
+		await this.bridge.close();
+	}
+}
+
+export class AgySubDriver {
+	private session: AgyAcpWarmSession;
+
+	constructor(defaultAgyBin = "agy") {
+		this.session = new AgyAcpWarmSession(defaultAgyBin);
+	}
+
+	streamSimple = (
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: SimpleStreamOptions,
+	): AssistantMessageEventStream => {
+		const stream = createAssistantMessageEventStream();
+		const hostContext = extractAgyHostContext(context.messages);
+		const transcript = collapseSystemMessages(context);
+		const tools = getCurrentTools(transcript.messages);
+		const targetAgyModelId = resolveAgyModelId(model.id, options?.reasoning);
+
+		(async () => {
+			const output: AssistantMessage = {
+				role: "assistant",
+				content: [],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "pending",
+				timestamp: Date.now(),
+			};
+			const emitter = new StreamBlockEmitter(stream, output);
+
+			try {
+				if (options?.signal?.aborted) {
+					throw new Error("Request was aborted");
+				}
+				let bridge = await this.session.ensureSession(
+					targetAgyModelId,
+					hostContext,
+					tools,
+					options?.signal,
+				);
+
+				const expectedIds = this.session.suspendedCalls.map((c) => c.callId);
+				const matchedResults = matchTrailingToolResults(transcript.messages, expectedIds);
+
+				emitter.ensureStarted();
+
+				if (matchedResults && this.session.suspendedCalls.length > 0) {
+					this.session.clearDeltaBuffer();
+					this.session.attachDeltaSink(emitter);
+					const toResume = this.session.suspendedCalls.splice(
+						0,
+						this.session.suspendedCalls.length,
+					);
+					for (const call of toResume) {
+						const tr = matchedResults.get(call.callId)!;
+						call.resolveHttp({
+							content: extractToolResultBlocks(tr),
+							isError: Boolean(tr.isError),
+						});
+					}
+				} else {
+					if (this.session.suspendedCalls.length > 0) {
+						await this.session.resetProcess();
+						bridge = await this.session.ensureSession(
+							targetAgyModelId,
+							hostContext,
+							tools,
+							options?.signal,
+						);
+					}
+
+					const nonSystem = transcript.messages.filter(
+						(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+					);
+					if (!this.session.syncedPrefix.isSynced(nonSystem)) {
+						await this.session.resetProcess();
+						bridge = await this.session.ensureSession(
+							targetAgyModelId,
+							hostContext,
+							tools,
+							options?.signal,
+						);
+					}
+
+					const { prompt } = buildTurnPromptDelta(
+						transcript.messages,
+						this.session.syncedPrefix.count,
+					);
+					this.session.clearDeltaBuffer();
+					this.session.attachDeltaSink(emitter);
+					this.session.startPromptTurn(prompt);
+				}
+
+				const outcome = await bridge.waitForNextStep(options?.signal);
+				this.session.attachDeltaSink(null);
+
+				if (outcome.kind === "error") {
+					throw new Error(outcome.message);
+				}
+
+				if (outcome.kind === "tool_calls") {
+					this.session.suspendedCalls = outcome.calls;
+					emitter.emitToolCalls(outcome.calls);
+					output.stopReason = "toolUse";
+					stream.push({ type: "done", reason: "toolUse", message: output });
+					stream.end();
+					return;
+				}
+
+				if (!emitter.sawText && outcome.resultText) {
+					emitter.onTextDelta(outcome.resultText);
+				}
+				emitter.closeActiveBlock();
+
+				if (outcome.usage) {
+					output.usage.input = outcome.usage.input;
+					output.usage.output = outcome.usage.output;
+					output.usage.cacheRead = outcome.usage.cacheRead;
+					output.usage.cacheWrite = outcome.usage.cacheWrite;
+					output.usage.totalTokens =
+						outcome.usage.input +
+						outcome.usage.output +
+						outcome.usage.cacheRead +
+						outcome.usage.cacheWrite;
+					calculateCost(model, output.usage);
+				}
+
+				output.stopReason = outcome.stopReason ?? "stop";
+
+				const nonSystemBefore = transcript.messages.filter(
+					(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+				);
+				this.session.syncedPrefix.recordTurn(nonSystemBefore, output);
+
+				stream.push({ type: "done", reason: output.stopReason, message: output });
+				stream.end();
+			} catch (error) {
+				this.session.attachDeltaSink(null);
+				await this.session.resetProcess();
+				emitter.closeActiveBlock();
+				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+				output.errorMessage = error instanceof Error ? error.message : String(error);
+				stream.push({ type: "error", reason: output.stopReason, error: output });
+				stream.end();
+			}
+		})();
+
+		return stream;
+	};
+
+	syncFinalizedAssistantMessage(message: unknown): void {
+		this.session.syncedPrefix.syncFinalizedAssistantMessage(message);
+	}
+
+	disposeSync(): void {
+		this.session.disposeSync();
+	}
+
+	async dispose(): Promise<void> {
+		await this.session.dispose();
+	}
+}

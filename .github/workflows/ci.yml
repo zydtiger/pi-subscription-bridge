@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run commit-stage hooks
+        uses: j178/prek-action@a823005f58e444f53aa44082571ac2cc45c38a87 # v3.1.3
+        with:
+          prek-version: "0.6.x"
+
+      - name: Run push-stage hooks
+        uses: j178/prek-action@a823005f58e444f53aa44082571ac2cc45c38a87 # v3.1.3
+        with:
+          prek-version: "0.6.x"
+          extra-args: --all-files --hook-stage pre-push
+
+      - name: Smoke-test packaged tarball
+        run: |
+          tarball="$(npm pack --silent)"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir" "$tarball"' EXIT
+          tar -xzf "$tarball" -C "$tmpdir"
+          test -f "$tmpdir/package/src/index.ts"
+          test -f "$tmpdir/package/README.md"
+          test -f "$tmpdir/package/LICENSE"
+          ln -s "$PWD/node_modules" "$tmpdir/package/node_modules"
+          node --input-type=module -e "
+            const mod = await import('$tmpdir/package/src/index.ts');
+            if (typeof mod.default !== 'function') throw new Error('Missing default export');
+            if (typeof mod.resolveRunnerBinary !== 'function') throw new Error('Missing resolveRunnerBinary');
+          "

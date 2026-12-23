@@ -1,0 +1,631 @@
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import readline from "node:readline";
+import {
+	type Api,
+	type AssistantMessage,
+	type AssistantMessageEventStream,
+	calculateCost,
+	collapseSystemMessages,
+	createAssistantMessageEventStream,
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	type Model,
+	type SimpleStreamOptions,
+	type Tool,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import {
+	buildSubprocessEnv,
+	CoroutineMcpBridge,
+	type SuspendedMcpCall,
+} from "./mcp-bridge.ts";
+import { type LiveDeltaSink, StreamBlockEmitter } from "./stream-emitter.ts";
+import {
+	buildTurnPromptDelta,
+	extractToolResultBlocks,
+	matchTrailingToolResults,
+	SyncedPrefixTracker,
+} from "./transcript-sync.ts";
+
+export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+function computeToolsSignature(tools: Tool[]): string {
+	return JSON.stringify(
+		tools.map((t) => ({
+			name: t.name,
+			description: t.description ?? "",
+			parameters: t.parameters ?? null,
+		})),
+	);
+}
+
+export function resolveClaudeEffort(reasoning?: string): ClaudeEffort {
+	switch (reasoning) {
+		case "low":
+		case "medium":
+		case "high":
+		case "xhigh":
+		case "max":
+			return reasoning;
+		case "minimal":
+			return "low";
+		default:
+			return "high";
+	}
+}
+
+class ClaudeWarmSession {
+	private proc: ChildProcessWithoutNullStreams | null = null;
+	private bridge = new CoroutineMcpBridge({ coalesceMs: 40 });
+	private sessionGeneration = 0;
+	private activeModelId = "";
+	private activeEffort: ClaudeEffort = "high";
+	private activeSystemPrompt = "";
+	private activeToolsSignature = "";
+
+	public syncedPrefix = new SyncedPrefixTracker();
+	public suspendedCalls: SuspendedMcpCall[] = [];
+
+	private deltaSink: LiveDeltaSink | null = null;
+	private bufferedDeltas: Array<{ kind: "thinking" | "text"; delta: string }> = [];
+	private sawPartialThinkingInStep = false;
+	private sawPartialTextInStep = false;
+	private currentAssistantMessageId = "";
+	private seenToolUseIds = new Set<string>();
+	private anonymousToolUseCount = 0;
+	private lastUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+	private readonly defaultClaudeBin: string;
+
+	constructor(defaultClaudeBin: string) {
+		this.defaultClaudeBin = defaultClaudeBin;
+	}
+
+	attachDeltaSink(sink: LiveDeltaSink | null): void {
+		this.deltaSink = sink;
+		if (sink && this.bufferedDeltas.length > 0) {
+			const pending = this.bufferedDeltas.splice(0, this.bufferedDeltas.length);
+			for (const item of pending) {
+				if (item.kind === "thinking") sink.onThinkingDelta(item.delta);
+				else sink.onTextDelta(item.delta);
+			}
+		}
+	}
+
+	private pushDelta(kind: "thinking" | "text", delta: string): void {
+		if (!delta) return;
+		if (this.deltaSink) {
+			if (kind === "thinking") this.deltaSink.onThinkingDelta(delta);
+			else this.deltaSink.onTextDelta(delta);
+		} else {
+			this.bufferedDeltas.push({ kind, delta });
+		}
+	}
+
+	async ensureStarted(
+		modelId: string,
+		effort: ClaudeEffort,
+		systemPrompt: string,
+		tools: Tool[],
+		signal?: AbortSignal,
+	): Promise<CoroutineMcpBridge> {
+		if (signal?.aborted) {
+			throw new Error("Request was aborted");
+		}
+		this.bridge.setTools(tools);
+		const mcpUrl = await this.bridge.start();
+		if (signal?.aborted) {
+			throw new Error("Request was aborted");
+		}
+		const toolsSignature = computeToolsSignature(tools);
+
+		if (
+			this.proc &&
+			this.proc.exitCode === null &&
+			this.activeModelId === modelId &&
+			this.activeEffort === effort &&
+			this.activeSystemPrompt === systemPrompt &&
+			this.activeToolsSignature === toolsSignature
+		) {
+			return this.bridge;
+		}
+
+		await this.resetProcess();
+		if (signal?.aborted) {
+			throw new Error("Request was aborted");
+		}
+		const gen = this.sessionGeneration;
+		this.activeModelId = modelId;
+		this.activeEffort = effort;
+		this.activeSystemPrompt = systemPrompt;
+		this.activeToolsSignature = toolsSignature;
+
+		const envBin = process.env.PI_CLAUDE_SUB_BIN?.trim();
+		if (envBin) {
+			const normalized = envBin.toLowerCase();
+			if (normalized === "off" || normalized === "0") {
+				throw new Error("Claude Code provider is disabled via PI_CLAUDE_SUB_BIN");
+			}
+		}
+		const claudeBin = envBin || this.defaultClaudeBin;
+		const mcpConfig = JSON.stringify({
+			mcpServers: {
+				core: {
+					type: "http",
+					url: mcpUrl,
+				},
+			},
+		});
+
+		const toolListText =
+			tools.length > 0 ? ` (${tools.map((t) => `\`${t.name}\``).join(", ")})` : "";
+		const corePrompt = [
+			systemPrompt || "You are an AI coding assistant running inside Pi Core Harness.",
+			"",
+			`IMPORTANT: All built-in tools are disabled. Use ONLY the \`mcp__core__*\` MCP tools provided by the \`core\` MCP server${toolListText} to inspect files and run commands.`,
+		].join("\n");
+
+		const args = [
+			"-p",
+			"--input-format",
+			"stream-json",
+			"--output-format",
+			"stream-json",
+			"--verbose",
+			"--include-partial-messages",
+			"--no-session-persistence",
+			"--tools",
+			"",
+			"--mcp-config",
+			mcpConfig,
+			"--strict-mcp-config",
+			"--setting-sources",
+			"",
+			"--disable-slash-commands",
+			"--permission-mode",
+			"bypassPermissions",
+			"--model",
+			modelId,
+			"--effort",
+			effort,
+			"--system-prompt",
+			corePrompt,
+		];
+
+		const env = buildSubprocessEnv();
+		const isJsScript = claudeBin.endsWith(".mjs") || claudeBin.endsWith(".js");
+		const spawnCmd = isJsScript ? process.env.NODE_BIN || "node" : claudeBin;
+		const spawnArgs = isJsScript ? [claudeBin, ...args] : args;
+		const proc = spawn(spawnCmd, spawnArgs, {
+			stdio: ["pipe", "pipe", "pipe"],
+			env,
+		});
+		this.proc = proc;
+
+		let stderrTail = "";
+		let outcomeDelivered = false;
+		const deliverProcessError = (message: string, clearProc: boolean) => {
+			if (this.sessionGeneration !== gen || this.proc !== proc) return;
+			if (clearProc) {
+				this.proc = null;
+			}
+			if (outcomeDelivered) return;
+			outcomeDelivered = true;
+			this.bridge.deliverOutcome({ kind: "error", message });
+		};
+
+		proc.stderr.on("data", (chunk: Buffer) => {
+			stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
+		});
+
+		const rl = readline.createInterface({ input: proc.stdout });
+		rl.on("line", (line) => {
+			if (this.sessionGeneration !== gen || this.proc !== proc) return;
+			this.handleStdoutLine(line);
+		});
+
+		proc.on("error", (err) => {
+			deliverProcessError(
+				`claude stream-json process error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				true,
+			);
+		});
+
+		proc.stdin.on("error", (err) => {
+			deliverProcessError(
+				`claude stream-json stdin error: ${err.message}${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				false,
+			);
+		});
+
+		proc.on("exit", (code, sig) => {
+			deliverProcessError(
+				`claude stream-json exited (code=${String(code)}, signal=${String(sig)})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+				true,
+			);
+		});
+
+		return this.bridge;
+	}
+
+	private handleStdoutLine(line: string): void {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith("{")) return;
+		let evt: Record<string, any>;
+		try {
+			evt = JSON.parse(trimmed);
+		} catch {
+			return;
+		}
+
+		// Real-time token deltas when `--include-partial-messages` is active
+		if (evt.type === "stream_event" && evt.event) {
+			const inner = evt.event;
+			if (inner.type === "message_start") {
+				this.sawPartialThinkingInStep = false;
+				this.sawPartialTextInStep = false;
+				this.currentAssistantMessageId =
+					typeof inner.message?.id === "string" ? inner.message.id : "";
+				this.seenToolUseIds.clear();
+				this.anonymousToolUseCount = 0;
+				return;
+			}
+			if (inner.type === "content_block_delta" && inner.delta) {
+				if (inner.delta.type === "thinking_delta" && typeof inner.delta.thinking === "string") {
+					this.sawPartialThinkingInStep = true;
+					this.pushDelta("thinking", inner.delta.thinking);
+				} else if (inner.delta.type === "text_delta" && typeof inner.delta.text === "string") {
+					this.sawPartialTextInStep = true;
+					this.pushDelta("text", inner.delta.text);
+				}
+			}
+			return;
+		}
+
+		if (evt.type === "assistant" && evt.message) {
+			const msg = evt.message;
+			if (msg.usage) {
+				this.lastUsage = {
+					input: Number(msg.usage.input_tokens ?? 0),
+					output: Number(msg.usage.output_tokens ?? 0),
+					cacheRead: Number(msg.usage.cache_read_input_tokens ?? 0),
+					cacheWrite: Number(msg.usage.cache_creation_input_tokens ?? 0),
+				};
+			}
+			if (typeof msg.id === "string" && msg.id && msg.id !== this.currentAssistantMessageId) {
+				this.currentAssistantMessageId = msg.id;
+				this.sawPartialThinkingInStep = false;
+				this.sawPartialTextInStep = false;
+				this.seenToolUseIds.clear();
+				this.anonymousToolUseCount = 0;
+			}
+			const blocks = Array.isArray(msg.content) ? msg.content : [];
+			for (const b of blocks) {
+				if (
+					b?.type === "thinking" &&
+					typeof b.thinking === "string" &&
+					b.thinking &&
+					!this.sawPartialThinkingInStep
+				) {
+					this.pushDelta("thinking", b.thinking);
+				} else if (
+					b?.type === "text" &&
+					typeof b.text === "string" &&
+					b.text &&
+					!this.sawPartialTextInStep
+				) {
+					this.pushDelta("text", b.text);
+				} else if (b?.type === "tool_use") {
+					if (typeof b.id === "string" && b.id) {
+						this.seenToolUseIds.add(b.id);
+					} else {
+						this.anonymousToolUseCount += 1;
+					}
+				}
+			}
+
+			const totalToolUses = this.seenToolUseIds.size + this.anonymousToolUseCount;
+			if (totalToolUses > 0 && msg.stop_reason !== null) {
+				this.bridge.setExpectedToolBatchSize(totalToolUses);
+			}
+			return;
+		}
+
+		if (evt.type === "result") {
+			this.sawPartialThinkingInStep = false;
+			this.sawPartialTextInStep = false;
+			this.currentAssistantMessageId = "";
+			this.seenToolUseIds.clear();
+			this.anonymousToolUseCount = 0;
+			const usage = evt.usage
+				? {
+						input: Number(evt.usage.input_tokens ?? this.lastUsage.input),
+						output: Number(evt.usage.output_tokens ?? this.lastUsage.output),
+						cacheRead: Number(evt.usage.cache_read_input_tokens ?? this.lastUsage.cacheRead),
+						cacheWrite: Number(evt.usage.cache_creation_input_tokens ?? this.lastUsage.cacheWrite),
+					}
+				: this.lastUsage;
+
+			if (evt.is_error) {
+				this.bridge.deliverOutcome({
+					kind: "error",
+					message:
+						typeof evt.result === "string" && evt.result
+							? evt.result
+							: "Claude CLI returned is_error=true",
+				});
+				return;
+			}
+
+			this.bridge.deliverOutcome({
+				kind: "turn_done",
+				resultText: typeof evt.result === "string" ? evt.result : undefined,
+				stopReason: evt.stop_reason === "max_tokens" ? "length" : "stop",
+				usage,
+			});
+		}
+	}
+
+	resetStepFlags(): void {
+		this.bufferedDeltas = [];
+		this.sawPartialThinkingInStep = false;
+		this.sawPartialTextInStep = false;
+		this.currentAssistantMessageId = "";
+		this.seenToolUseIds.clear();
+		this.anonymousToolUseCount = 0;
+	}
+
+	sendUserPrompt(text: string): void {
+		if (!this.proc || !this.proc.stdin.writable) {
+			throw new Error("Claude warm process stdin is not writable");
+		}
+		this.resetStepFlags();
+		const frame = JSON.stringify({
+			type: "user",
+			message: {
+				role: "user",
+				content: text,
+			},
+		});
+		this.proc.stdin.write(`${frame}\n`);
+	}
+
+	private resolveSuspendedCalls(reason: string): void {
+		const suspended = this.suspendedCalls.splice(0, this.suspendedCalls.length);
+		for (const call of suspended) {
+			call.resolveHttp({
+				content: [{ type: "text", text: reason }],
+				isError: true,
+			});
+		}
+	}
+
+	async resetProcess(): Promise<void> {
+		this.sessionGeneration += 1;
+		this.resolveSuspendedCalls("Session reset");
+		this.bridge.abortQueuedCalls("Session reset");
+		this.activeModelId = "";
+		this.activeSystemPrompt = "";
+		this.activeToolsSignature = "";
+		this.syncedPrefix.reset();
+		this.resetStepFlags();
+		if (this.proc) {
+			const p = this.proc;
+			this.proc = null;
+			if (p.pid !== undefined && p.exitCode === null && p.signalCode === null) {
+				p.kill("SIGTERM");
+				await new Promise<void>((resolve) => {
+					const t = setTimeout(() => {
+						p.kill("SIGKILL");
+						resolve();
+					}, 1000);
+					p.once("exit", () => {
+						clearTimeout(t);
+						resolve();
+					});
+				});
+			}
+		}
+	}
+
+	disposeSync(): void {
+		this.sessionGeneration += 1;
+		this.resolveSuspendedCalls("Session reset");
+		this.bridge.abortQueuedCalls("Session disposed");
+		this.activeModelId = "";
+		this.activeSystemPrompt = "";
+		this.activeToolsSignature = "";
+		this.syncedPrefix.reset();
+		this.resetStepFlags();
+		if (this.proc) {
+			const p = this.proc;
+			this.proc = null;
+			if (p.pid !== undefined && p.exitCode === null && p.signalCode === null) {
+				try {
+					p.kill("SIGTERM");
+				} catch {
+					// ignore best-effort exit cleanup
+				}
+			}
+		}
+	}
+
+	async dispose(): Promise<void> {
+		await this.resetProcess();
+		await this.bridge.close();
+	}
+}
+
+export class ClaudeSubDriver {
+	private session: ClaudeWarmSession;
+
+	constructor(defaultClaudeBin = "claude") {
+		this.session = new ClaudeWarmSession(defaultClaudeBin);
+	}
+
+	streamSimple = (
+		model: Model<Api>,
+		context: TranscriptContext,
+		options?: SimpleStreamOptions,
+	): AssistantMessageEventStream => {
+		const stream = createAssistantMessageEventStream();
+		const transcript = collapseSystemMessages(context);
+		const systemPrompt = getCurrentSystemPrompt(transcript.messages);
+		const tools = getCurrentTools(transcript.messages);
+		const effort = resolveClaudeEffort(options?.reasoning);
+
+		(async () => {
+			const output: AssistantMessage = {
+				role: "assistant",
+				content: [],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "pending",
+				timestamp: Date.now(),
+			};
+			const emitter = new StreamBlockEmitter(stream, output);
+
+			try {
+				if (options?.signal?.aborted) {
+					throw new Error("Request was aborted");
+				}
+				let bridge = await this.session.ensureStarted(
+					model.id,
+					effort,
+					systemPrompt,
+					tools,
+					options?.signal,
+				);
+
+				const expectedIds = this.session.suspendedCalls.map((c) => c.callId);
+				const matchedResults = matchTrailingToolResults(transcript.messages, expectedIds);
+
+				emitter.ensureStarted();
+
+				if (matchedResults && this.session.suspendedCalls.length > 0) {
+					this.session.resetStepFlags();
+					this.session.attachDeltaSink(emitter);
+					const toResume = this.session.suspendedCalls.splice(
+						0,
+						this.session.suspendedCalls.length,
+					);
+					for (const call of toResume) {
+						const tr = matchedResults.get(call.callId)!;
+						call.resolveHttp({
+							content: extractToolResultBlocks(tr),
+							isError: Boolean(tr.isError),
+						});
+					}
+				} else {
+					if (this.session.suspendedCalls.length > 0) {
+						await this.session.resetProcess();
+						bridge = await this.session.ensureStarted(
+							model.id,
+							effort,
+							systemPrompt,
+							tools,
+							options?.signal,
+						);
+					}
+
+					const nonSystem = transcript.messages.filter(
+						(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+					);
+					if (!this.session.syncedPrefix.isSynced(nonSystem)) {
+						await this.session.resetProcess();
+						bridge = await this.session.ensureStarted(
+							model.id,
+							effort,
+							systemPrompt,
+							tools,
+							options?.signal,
+						);
+					}
+
+					const { prompt } = buildTurnPromptDelta(
+						transcript.messages,
+						this.session.syncedPrefix.count,
+					);
+					this.session.resetStepFlags();
+					this.session.attachDeltaSink(emitter);
+					this.session.sendUserPrompt(prompt);
+				}
+
+				const outcome = await bridge.waitForNextStep(options?.signal);
+				this.session.attachDeltaSink(null);
+
+				if (outcome.kind === "error") {
+					throw new Error(outcome.message);
+				}
+
+				if (outcome.kind === "tool_calls") {
+					this.session.suspendedCalls = outcome.calls;
+					emitter.emitToolCalls(outcome.calls);
+					output.stopReason = "toolUse";
+					stream.push({ type: "done", reason: "toolUse", message: output });
+					stream.end();
+					return;
+				}
+
+				if (!emitter.sawText && outcome.resultText) {
+					emitter.onTextDelta(outcome.resultText);
+				}
+				emitter.closeActiveBlock();
+
+				if (outcome.usage) {
+					output.usage.input = outcome.usage.input;
+					output.usage.output = outcome.usage.output;
+					output.usage.cacheRead = outcome.usage.cacheRead;
+					output.usage.cacheWrite = outcome.usage.cacheWrite;
+					output.usage.totalTokens =
+						outcome.usage.input +
+						outcome.usage.output +
+						outcome.usage.cacheRead +
+						outcome.usage.cacheWrite;
+					calculateCost(model, output.usage);
+				}
+
+				output.stopReason = outcome.stopReason ?? "stop";
+
+				const nonSystemBefore = transcript.messages.filter(
+					(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
+				);
+				this.session.syncedPrefix.recordTurn(nonSystemBefore, output);
+
+				stream.push({ type: "done", reason: output.stopReason, message: output });
+				stream.end();
+			} catch (error) {
+				this.session.attachDeltaSink(null);
+				await this.session.resetProcess();
+				emitter.closeActiveBlock();
+				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+				output.errorMessage = error instanceof Error ? error.message : String(error);
+				stream.push({ type: "error", reason: output.stopReason, error: output });
+				stream.end();
+			}
+		})();
+
+		return stream;
+	};
+
+	syncFinalizedAssistantMessage(message: unknown): void {
+		this.session.syncedPrefix.syncFinalizedAssistantMessage(message);
+	}
+
+	disposeSync(): void {
+		this.session.disposeSync();
+	}
+
+	async dispose(): Promise<void> {
+		await this.session.dispose();
+	}
+}
