@@ -200,7 +200,7 @@ export class CoroutineMcpBridge {
 				result: {
 					protocolVersion: "2024-11-05",
 					capabilities: { tools: {} },
-					serverInfo: { name: "pi-core-mcp-bridge", version: "0.2.1" },
+					serverInfo: { name: "pi-core-mcp-bridge", version: "0.2.2" },
 				},
 			});
 			return;
