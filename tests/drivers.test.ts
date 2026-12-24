@@ -1565,6 +1565,836 @@ rl.on("line", async (line) => {
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("AgySubDriver steers mid-turn across parallel and chained tool calls without resetting the warm session", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-warm-steer-test-"));
+		const eventLog = path.join(tmpRoot, "events.jsonl");
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const log = (obj) => fs.appendFileSync(${JSON.stringify(eventLog)}, JSON.stringify(obj) + "\\n");
+log({ event: "spawn", pid: process.pid });
+
+const rl = readline.createInterface({ input: process.stdin });
+let mcpUrl = "";
+let activePromptId = null;
+let promptCount = 0;
+
+rl.on("line", async (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		mcpUrl = msg.params?.mcpServers?.[0]?.url || "";
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-steer" } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		promptCount += 1;
+		const thisCount = promptCount;
+		const promptText = msg.params?.prompt?.[0]?.text || "";
+		log({ event: "prompt", count: thisCount, id: msg.id, text: promptText });
+
+		if (thisCount === 1) {
+			activePromptId = msg.id;
+			// Invoke two parallel MCP tool calls and wait for their HTTP responses.
+			const [r1, r2] = await Promise.all([
+				fetch(mcpUrl, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name: "read", arguments: { path: "common.md" } },
+					}),
+				}).then((r) => r.json()),
+				fetch(mcpUrl, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 2,
+						method: "tools/call",
+						params: { name: "ls", arguments: { path: "conventions" } },
+					}),
+				}).then((r) => r.json()),
+			]);
+			const out1 = r1?.result?.content?.[0]?.text || "";
+			const out2 = r2?.result?.content?.[0]?.text || "";
+			log({ event: "batch1_resolved", out1, out2, activePromptId });
+
+			// Under steering, activePromptId is now prompt #2's RPC id!
+			// Perform a second tool call under the steered turn before finishing.
+			const r3 = await fetch(mcpUrl, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 3,
+					method: "tools/call",
+					params: { name: "read", arguments: { path: "design-rules.md" } },
+				}),
+			}).then((r) => r.json());
+			const out3 = r3?.result?.content?.[0]?.text || "";
+
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "usage_update", used: 18450, size: 1048576 } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "steered-done:" + out1 + "+" + out2 + "+" + out3 },
+					},
+				},
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: activePromptId,
+				result: {
+					stopReason: "end_turn",
+					usage: { inputTokens: 4000, outputTokens: 250, cachedReadTokens: 14200 },
+				},
+			}));
+		} else if (thisCount === 2) {
+			// Real agy acp retires the previous session/prompt RPC immediately upon receiving a steering prompt!
+			const retiredId = activePromptId;
+			activePromptId = msg.id;
+			log({ event: "retire_prev_prompt", retiredId, newActiveId: activePromptId });
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: retiredId,
+				result: {
+					stopReason: "end_turn",
+					usage: { inputTokens: 10000, outputTokens: 100, cachedReadTokens: 0 },
+				},
+			}));
+		} else if (thisCount === 3) {
+			// Subsequent ordinary user turn on the same warm session
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					update: {
+						sessionUpdate: "agent_message_chunk",
+						content: { type: "text", text: "turn2-warm:" + promptText },
+					},
+				},
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: {
+					stopReason: "end_turn",
+					usage: { inputTokens: 500, outputTokens: 50, cachedReadTokens: 18500 },
+				},
+			}));
+		}
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const model = { id: "gemini-4-carbon", api: "antigravity-acp", provider: "antigravity" } as any;
+			const u1 = { role: "user", content: "other repos dont have the design rules right?" };
+
+			// Step 1: emits 2 parallel tool calls (read + ls)
+			const s1Events = await collectStreamEvents(driver.streamSimple(model, { messages: [u1] } as any));
+			const s1Done = s1Events.find((e) => e.type === "done");
+			assert.ok(s1Done);
+			assert.equal(s1Done.reason, "toolUse");
+			const calls1 = s1Done.message.content.filter((b: any) => b.type === "toolCall");
+			assert.equal(calls1.length, 2);
+			const initialPid = (driver as any).session.proc?.pid;
+			assert.ok(initialPid);
+
+			// Simulate message_end in-place formatting on the toolUse assistant message
+			const formattedS1Msg = { ...s1Done.message };
+			driver.syncFinalizedAssistantMessage(formattedS1Msg);
+
+			// Step 2: tool results arrive out of order PLUS two queued mid-turn steering user messages
+			const trLs = {
+				role: "toolResult",
+				toolCallId: calls1[1].id,
+				toolName: calls1[1].name,
+				content: [{ type: "text", text: "LS_OK" }],
+				isError: false,
+			};
+			const trRead = {
+				role: "toolResult",
+				toolCallId: calls1[0].id,
+				toolName: calls1[0].name,
+				content: [{ type: "text", text: "READ_OK" }],
+				isError: false,
+			};
+			const steer1 = {
+				role: "user",
+				content: "and also are you sure your design rules are included?",
+			};
+			const steer2 = {
+				role: "user",
+				content: "check design-rules.md too before answering",
+			};
+
+			const s2Events = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [u1, formattedS1Msg, trLs, trRead, steer1, steer2],
+				} as any),
+			);
+			const s2Done = s2Events.find((e) => e.type === "done");
+			assert.ok(s2Done, "retired prompt #1 must not prematurely terminate the steered step");
+			assert.equal(s2Done.reason, "toolUse", "steered step must yield the second-round tool call");
+			assert.equal((driver as any).session.proc?.pid, initialPid, "warm agy PID must be preserved");
+
+			const calls2 = s2Done.message.content.filter((b: any) => b.type === "toolCall");
+			assert.equal(calls2.length, 1);
+			assert.equal(calls2[0].arguments.path, "design-rules.md");
+
+			// Step 3: resume second-round tool call normally -> completes steered turn
+			const trDesign = {
+				role: "toolResult",
+				toolCallId: calls2[0].id,
+				toolName: "read",
+				content: [{ type: "text", text: "RULES_OK" }],
+				isError: false,
+			};
+			const s3Events = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [u1, formattedS1Msg, trLs, trRead, steer1, steer2, s2Done.message, trDesign],
+				} as any),
+			);
+			const s3Done = s3Events.find((e) => e.type === "done");
+			assert.ok(s3Done);
+			assert.equal(s3Done.reason, "stop");
+			assert.equal(s3Done.message.content[0]?.text, "steered-done:READ_OK+LS_OK+RULES_OK");
+			assert.equal(s3Done.message.usage.cacheRead, 14200);
+			assert.equal((driver as any).session.proc?.pid, initialPid);
+
+			// Step 4: subsequent normal user turn stays synced on the exact same warm session (no <core_context_sync> reset)
+			const uNext = { role: "user", content: "great, now summarize" };
+			const s4Events = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [
+						u1,
+						formattedS1Msg,
+						trLs,
+						trRead,
+						steer1,
+						steer2,
+						s2Done.message,
+						trDesign,
+						s3Done.message,
+						uNext,
+					],
+				} as any),
+			);
+			const s4Done = s4Events.find((e) => e.type === "done");
+			assert.ok(s4Done);
+			assert.equal(s4Done.reason, "stop");
+			assert.equal(s4Done.message.content[0]?.text, "turn2-warm:great, now summarize");
+			assert.equal((driver as any).session.proc?.pid, initialPid);
+
+			const entries = fs
+				.readFileSync(eventLog, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			assert.equal(entries.filter((e) => e.event === "spawn").length, 1, "must spawn agy only once");
+
+			// Verify steering prompt #2 was ingested and retired prompt #1 BEFORE batch1 HTTP responses resolved!
+			const retireIdx = entries.findIndex((e) => e.event === "retire_prev_prompt");
+			const batch1Idx = entries.findIndex((e) => e.event === "batch1_resolved");
+			assert.ok(retireIdx > 0 && batch1Idx > retireIdx, "steering RPC handoff must precede HTTP tool resolution");
+
+			const prompts = entries.filter((e) => e.event === "prompt");
+			assert.equal(prompts.length, 3);
+			assert.equal(
+				prompts[1].text,
+				"and also are you sure your design rules are included?\n\ncheck design-rules.md too before answering",
+			);
+			assert.equal(prompts[2].text, "great, now summarize");
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("ClaudeSubDriver folds mid-turn steering user frames before resolving MCP tool calls without resetting the warm session", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-claude-warm-steer-test-"));
+		const eventLog = path.join(tmpRoot, "events.jsonl");
+		const fakeClaude = path.join(tmpRoot, "fake-claude.mjs");
+		fs.writeFileSync(
+			fakeClaude,
+			`import fs from "node:fs";
+import readline from "node:readline";
+const log = (obj) => fs.appendFileSync(${JSON.stringify(eventLog)}, JSON.stringify(obj) + "\\n");
+log({ event: "spawn", pid: process.pid });
+
+const argv = process.argv.slice(2);
+const mcpIdx = argv.indexOf("--mcp-config");
+const mcpUrl = mcpIdx >= 0 ? JSON.parse(argv[mcpIdx + 1])?.mcpServers?.core?.url || "" : "";
+const rl = readline.createInterface({ input: process.stdin });
+
+let inToolRound = false;
+const midTurnFolded = [];
+let turnCount = 0;
+
+rl.on("line", async (line) => {
+	const frame = JSON.parse(line);
+	const text = String(frame?.message?.content ?? "");
+	if (inToolRound) {
+		midTurnFolded.push(text);
+		log({ event: "folded_mid_turn", text });
+		return;
+	}
+	turnCount += 1;
+	log({ event: "turn_start", turnCount, text });
+	if (turnCount === 1) {
+		inToolRound = true;
+		const res = await fetch(mcpUrl, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "ls", arguments: { path: "docs" } },
+			}),
+		}).then((r) => r.json());
+		inToolRound = false;
+		const toolOut = res?.result?.content?.[0]?.text || "";
+		log({ event: "tool_resolved", toolOut, foldedSnapshot: [...midTurnFolded] });
+		const reply = "claude-steered:" + toolOut + "|folded:" + midTurnFolded.splice(0).join(";");
+		console.log(JSON.stringify({
+			type: "assistant",
+			message: {
+				id: "msg_steered_1",
+				stop_reason: "end_turn",
+				usage: { input_tokens: 900, output_tokens: 80, cache_read_input_tokens: 12000, cache_creation_input_tokens: 0 },
+				content: [{ type: "text", text: reply }],
+			},
+		}));
+		console.log(JSON.stringify({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			stop_reason: "end_turn",
+			result: reply,
+			usage: { input_tokens: 1800, output_tokens: 120, cache_read_input_tokens: 24000, cache_creation_input_tokens: 0 },
+		}));
+	} else {
+		const reply = "claude-turn2:" + text;
+		console.log(JSON.stringify({
+			type: "result",
+			subtype: "success",
+			is_error: false,
+			stop_reason: "end_turn",
+			result: reply,
+			usage: { input_tokens: 300, output_tokens: 40, cache_read_input_tokens: 13000, cache_creation_input_tokens: 0 },
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevClaude = process.env.PI_CLAUDE_SUB_BIN;
+		delete process.env.PI_CLAUDE_SUB_BIN;
+		const driver = new ClaudeSubDriver(fakeClaude);
+		try {
+			const model = {
+				id: "claude-sonnet-5-5",
+				api: "claude-code-stream-json",
+				provider: "claude-code",
+			} as any;
+			const u1 = { role: "user", content: "inspect docs" };
+
+			const s1Events = await collectStreamEvents(driver.streamSimple(model, { messages: [u1] } as any));
+			const s1Done = s1Events.find((e) => e.type === "done");
+			assert.ok(s1Done);
+			assert.equal(s1Done.reason, "toolUse");
+			const call = s1Done.message.content.find((b: any) => b.type === "toolCall");
+			assert.ok(call);
+			const initialPid = (driver as any).session.proc?.pid;
+			assert.ok(initialPid);
+
+			const tr = {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: "ls",
+				content: [{ type: "text", text: "ARCHITECTURE.md" }],
+				isError: false,
+			};
+			const steerA = { role: "user", content: "focus on design rules" };
+			const steerB = { role: "user", content: "include cross-repo behavior" };
+
+			const s2Events = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [u1, s1Done.message, tr, steerA, steerB],
+				} as any),
+			);
+			const s2Done = s2Events.find((e) => e.type === "done");
+			assert.ok(s2Done);
+			assert.equal(s2Done.reason, "stop");
+			assert.equal(
+				s2Done.message.content[0]?.text,
+				"claude-steered:ARCHITECTURE.md|folded:focus on design rules;include cross-repo behavior",
+			);
+			assert.equal((driver as any).session.proc?.pid, initialPid, "warm claude PID must be preserved");
+
+			// Subsequent Turn 2 stays synced on the warm subprocess
+			const u2 = { role: "user", content: "next question" };
+			const s3Events = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [u1, s1Done.message, tr, steerA, steerB, s2Done.message, u2],
+				} as any),
+			);
+			const s3Done = s3Events.find((e) => e.type === "done");
+			assert.ok(s3Done);
+			assert.equal(s3Done.message.content[0]?.text, "claude-turn2:next question");
+			assert.equal((driver as any).session.proc?.pid, initialPid);
+
+			const entries = fs
+				.readFileSync(eventLog, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			assert.equal(entries.filter((e) => e.event === "spawn").length, 1, "must spawn claude only once");
+			const resolvedEvt = entries.find((e) => e.event === "tool_resolved");
+			assert.deepEqual(resolvedEvt?.foldedSnapshot, [
+				"focus on design rules",
+				"include cross-repo behavior",
+			]);
+		} finally {
+			await driver.dispose();
+			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("AgySubDriver bounds cold-resumed 500KB+ transcripts below agy acp truncation limits and preserves the trailing question", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-cold-budget-test-"));
+		const capturedPromptFile = path.join(tmpRoot, "prompt.txt");
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-budget" } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		const promptText = msg.params?.prompt?.[0]?.text || "";
+		fs.writeFileSync(${JSON.stringify(capturedPromptFile)}, promptText, "utf8");
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answered-tail" } } },
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			id: msg.id,
+			result: { stopReason: "end_turn", usage: { inputTokens: 20000, outputTokens: 30 } },
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const messages: any[] = [];
+			for (let i = 0; i < 25; i++) {
+				messages.push({ role: "user", content: `Earlier task #${i}` });
+				messages.push({
+					role: "assistant",
+					content: [
+						{ type: "text", text: `Completed task #${i}` },
+						{ type: "toolCall", id: `tc_${i}`, name: "read", arguments: { path: `f_${i}.ts` } },
+					],
+				});
+				messages.push({
+					role: "toolResult",
+					toolCallId: `tc_${i}`,
+					toolName: "read",
+					content: [{ type: "text", text: "X".repeat(25_000) }],
+					isError: false,
+				});
+			}
+			messages.push({
+				role: "user",
+				content: "FINAL_LIVE_QUESTION: is config/agents/pi completely removed now?",
+			});
+
+			const events = await collectStreamEvents(
+				driver.streamSimple(
+					{ id: "gemini-4-carbon", api: "antigravity-acp", provider: "antigravity" } as any,
+					{ messages } as any,
+				),
+			);
+			const doneEvt = events.find((e) => e.type === "done");
+			assert.ok(doneEvt);
+			assert.equal(doneEvt.reason, "stop");
+
+			const sentPrompt = fs.readFileSync(capturedPromptFile, "utf8");
+			const sentBytes = Buffer.byteLength(sentPrompt, "utf8");
+			assert.ok(sentBytes <= 160_000, `Expected <= 160000 UTF-8 bytes on wire, got ${sentBytes}`);
+			assert.ok(
+				sentPrompt.endsWith(
+					"</core_context_sync>\n\nFINAL_LIVE_QUESTION: is config/agents/pi completely removed now?",
+				),
+			);
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("isolates cacheRetention:'none' and disableContinuation side calls from active warm sessions in both drivers", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ephemeral-side-call-test-"));
+		const agySpawnsFile = path.join(tmpRoot, "agy-spawns.jsonl");
+		const claudeSpawnsFile = path.join(tmpRoot, "claude-spawns.jsonl");
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		const fakeClaude = path.join(tmpRoot, "fake-claude.mjs");
+
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.appendFileSync(${JSON.stringify(agySpawnsFile)}, JSON.stringify({ pid: process.pid }) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+let mcpUrl = "";
+rl.on("line", async (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		mcpUrl = msg.params?.mcpServers?.[0]?.url || "";
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-" + process.pid } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		const promptText = msg.params?.prompt?.[0]?.text || "";
+		if (promptText.includes("START_TOOL")) {
+			const res = await fetch(mcpUrl, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "read", arguments: { path: "a.txt" } },
+				}),
+			});
+			const payload = await res.json();
+			const out = payload?.result?.content?.[0]?.text || "";
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RESUMED:" + out } } },
+			}));
+			console.log(JSON.stringify({
+				jsonrpc: "2.0",
+				id: msg.id,
+				result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 99 } },
+			}));
+			return;
+		}
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SUMMARY_OK:" + process.pid } } },
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			id: msg.id,
+			result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } },
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		fs.writeFileSync(
+			fakeClaude,
+			`import fs from "node:fs";
+import readline from "node:readline";
+fs.appendFileSync(${JSON.stringify(claudeSpawnsFile)}, JSON.stringify({ pid: process.pid }) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+	const msg = JSON.parse(line);
+	const text = msg?.message?.content?.[0]?.text || "";
+	console.log(JSON.stringify({
+		type: "result",
+		result: (text.includes("SUMMARIZE") ? "CLAUDE_SUMMARY" : "CLAUDE_MAIN") + ":" + process.pid,
+		stop_reason: "end_turn",
+	}));
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		const prevClaude = process.env.PI_CLAUDE_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_CLAUDE_SUB_BIN;
+
+		const agyDriver = new AgySubDriver(fakeAgy);
+		const claudeDriver = new ClaudeSubDriver(fakeClaude);
+		try {
+			const agyModel = { id: "gemini-4-carbon", api: "antigravity-acp", provider: "antigravity" } as any;
+			const tools = [
+				{
+					name: "read",
+					description: "Read file",
+					parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+				},
+			];
+
+			// Start a main warm Agy tool turn so main session has an active PID + suspendedCalls
+			const step1 = await collectStreamEvents(
+				agyDriver.streamSimple(agyModel, {
+					messages: [
+						{ role: "system", content: "Host", tools },
+						{ role: "user", content: "START_TOOL" },
+					],
+				} as any),
+			);
+			const step1Done = step1.find((e) => e.type === "done");
+			assert.equal(step1Done?.reason, "toolUse");
+			const warmAgyPid = (agyDriver as any).session.proc?.pid;
+			assert.ok(warmAgyPid);
+			assert.equal((agyDriver as any).session.suspendedCalls.length, 1);
+
+			// Run a Pi compaction-style summarization side call (cacheRetention: "none", no tools)
+			const sideEvents = await collectStreamEvents(
+				agyDriver.streamSimple(
+					agyModel,
+					{ messages: [{ role: "user", content: "Summarize prior conversation" }] } as any,
+					{ cacheRetention: "none" } as any,
+				),
+			);
+			const sideDone = sideEvents.find((e) => e.type === "done");
+			assert.equal(sideDone?.reason, "stop");
+			assert.equal((agyDriver as any).ephemeralSessions.size, 0, "ephemeral session must dispose after completion");
+			assert.equal((agyDriver as any).session.proc?.pid, warmAgyPid, "main warm Agy PID must survive side call");
+			assert.equal((agyDriver as any).session.suspendedCalls.length, 1, "suspended tool call must survive side call");
+
+			// Resume the suspended tool call on the intact warm Agy session!
+			const toolCall = step1Done.message.content.find((b: any) => b.type === "toolCall");
+			const step2 = await collectStreamEvents(
+				agyDriver.streamSimple(agyModel, {
+					messages: [
+						{ role: "system", content: "Host", tools },
+						{ role: "user", content: "START_TOOL" },
+						step1Done.message,
+						{
+							role: "toolResult",
+							toolCallId: toolCall.id,
+							toolName: "read",
+							content: [{ type: "text", text: "FILE_PAYLOAD" }],
+							isError: false,
+						},
+					],
+				} as any),
+			);
+			const step2Done = step2.find((e) => e.type === "done");
+			assert.equal(step2Done?.reason, "stop");
+			assert.equal((agyDriver as any).session.proc?.pid, warmAgyPid);
+			assert.match(
+				step2Done.message.content.map((b: any) => b.text || "").join(""),
+				/RESUMED:FILE_PAYLOAD/,
+			);
+
+			// Verify ClaudeSubDriver similarly isolates disableContinuation / cacheRetention: "none"
+			const claudeModel = { id: "claude-sonnet-5-5", api: "claude-code-stream-json", provider: "claude-code" } as any;
+			const c1 = await collectStreamEvents(
+				claudeDriver.streamSimple(claudeModel, { messages: [{ role: "user", content: "turn 1" }] } as any),
+			);
+			const c1Done = c1.find((e) => e.type === "done");
+			const warmClaudePid = (claudeDriver as any).session.proc?.pid;
+			assert.ok(warmClaudePid);
+
+			const cSide = await collectStreamEvents(
+				claudeDriver.streamSimple(
+					claudeModel,
+					{ messages: [{ role: "user", content: "SUMMARIZE branch" }] } as any,
+					{ disableContinuation: true } as any,
+				),
+			);
+			assert.ok(cSide.some((e) => e.type === "done"));
+			assert.equal((claudeDriver as any).ephemeralSessions.size, 0);
+			assert.equal((claudeDriver as any).session.proc?.pid, warmClaudePid);
+
+			const c2 = await collectStreamEvents(
+				claudeDriver.streamSimple(claudeModel, {
+					messages: [
+						{ role: "user", content: "turn 1" },
+						c1Done.message,
+						{ role: "user", content: "turn 2" },
+					],
+				} as any),
+			);
+			assert.ok(c2.some((e) => e.type === "done"));
+			assert.equal((claudeDriver as any).session.proc?.pid, warmClaudePid);
+		} finally {
+			await agyDriver.dispose();
+			await claudeDriver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			if (prevClaude !== undefined) process.env.PI_CLAUDE_SUB_BIN = prevClaude;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("resets stale warm session cleanly on mid-turn split-turn compaction + concurrent steering", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-split-compact-steer-test-"));
+		const promptsFile = path.join(tmpRoot, "prompts.jsonl");
+		const fakeAgy = path.join(tmpRoot, "fake-agy");
+		fs.writeFileSync(
+			fakeAgy,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+let mcpUrl = "";
+rl.on("line", async (line) => {
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/new") {
+		mcpUrl = msg.params?.mcpServers?.[0]?.url || "";
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-" + process.pid } }));
+	} else if (msg.method === "session/set_model") {
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
+	} else if (msg.method === "session/prompt") {
+		const text = msg.params?.prompt?.[0]?.text || "";
+		fs.appendFileSync(${JSON.stringify(promptsFile)}, JSON.stringify({ pid: process.pid, text }) + "\\n");
+		if (text.includes("TURN_BEFORE_SPLIT_COMPACT")) {
+			await fetch(mcpUrl, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "read", arguments: { path: "big.txt" } },
+				}),
+			});
+			return;
+		}
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "POST_COMPACT_STEERED_OK" } } },
+		}));
+		console.log(JSON.stringify({
+			jsonrpc: "2.0",
+			id: msg.id,
+			result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 8 } },
+		}));
+	}
+});
+`,
+			{ mode: 0o755 },
+		);
+
+		const prevAgy = process.env.PI_AGY_SUB_BIN;
+		delete process.env.PI_AGY_SUB_BIN;
+		const driver = new AgySubDriver(fakeAgy);
+		try {
+			const model = { id: "gemini-4-carbon", api: "antigravity-acp", provider: "antigravity" } as any;
+			const tools = [
+				{
+					name: "read",
+					description: "Read file",
+					parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+				},
+			];
+			const turn1 = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [
+						{ role: "system", content: "Host", tools },
+						{ role: "user", content: "OLD_TURN_1" },
+						{ role: "assistant", content: [{ type: "text", text: "OLD_REPLY_1" }] },
+						{ role: "user", content: "TURN_BEFORE_SPLIT_COMPACT" },
+					],
+				} as any),
+			);
+			const turn1Done = turn1.find((e) => e.type === "done");
+			assert.equal(turn1Done?.reason, "toolUse");
+			const pidBefore = (driver as any).session.proc?.pid;
+			const toolCall = turn1Done.message.content.find((b: any) => b.type === "toolCall");
+
+			// Simulate Pi threshold split-turn auto-compaction replacing earlier prefix with compactionSummary
+			// while a user steering message was also queued during the tool call
+			const compactedSummary =
+				"The conversation history before this point was compacted into the following summary:\n\n<summary>\nEarlier context summary.\n</summary>";
+			const turn2 = await collectStreamEvents(
+				driver.streamSimple(model, {
+					messages: [
+						{ role: "system", content: "Host", tools },
+						{ role: "user", content: compactedSummary },
+						turn1Done.message,
+						{
+							role: "toolResult",
+							toolCallId: toolCall.id,
+							toolName: "read",
+							content: [{ type: "text", text: "BIG_TOOL_OUTPUT" }],
+							isError: false,
+						},
+						{ role: "user", content: "STEER_AFTER_SPLIT_COMPACT: include DRAGONFRUIT" },
+					],
+				} as any),
+			);
+			const turn2Done = turn2.find((e) => e.type === "done");
+			assert.equal(turn2Done?.reason, "stop");
+			const pidAfter = (driver as any).session.proc?.pid;
+			assert.ok(pidAfter && pidAfter !== pidBefore, "diverged prefix after compaction must respawn cleanly");
+
+			const logged = fs
+				.readFileSync(promptsFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			const replayPrompt = logged[logged.length - 1]!.text as string;
+			assert.ok(replayPrompt.includes("<summary>\nEarlier context summary.\n</summary>"));
+			assert.ok(replayPrompt.includes("BIG_TOOL_OUTPUT"));
+			assert.ok(
+				replayPrompt.endsWith("</core_context_sync>\n\nSTEER_AFTER_SPLIT_COMPACT: include DRAGONFRUIT"),
+			);
+		} finally {
+			await driver.dispose();
+			if (prevAgy !== undefined) process.env.PI_AGY_SUB_BIN = prevAgy;
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("native web tool routing", () => {

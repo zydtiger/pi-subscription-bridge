@@ -22,9 +22,13 @@ Test files:
   driver env disable behavior.
 - `tests/drivers.test.ts`: effort/model mapping, `findOnPath`, ACP permission
   gating, error handling, `disposeSync` sandbox cleanup, warm-session sync
-  across `message_end` edits, multi-block Claude deduplication, abort signals,
-  and usage accounting using deterministic fake CLI scripts and a
-  `node:module` `registerHooks` mock for `@earendil-works/pi-ai`.
+  across `message_end` edits, mid-turn warm steering across single/parallel
+  tools and multi-message queues, ephemeral side-call isolation
+  (`cacheRetention: "none"` / `disableContinuation`), split-turn compaction +
+  concurrent steering recovery, bounded cold-sync prompt replay, multi-block
+  Claude deduplication, abort signals, and usage accounting using deterministic
+  fake CLI scripts and a `node:module` `registerHooks` mock for
+  `@earendil-works/pi-ai`.
 - `tests/mcp-bridge.test.ts`: loopback HTTP authentication, JSON Schema
   preservation, batch coalescing, FIFO outcome ordering, abort signals,
   keep-alive shutdown, malformed socket resilience, and error handling.
@@ -34,9 +38,10 @@ Test files:
   lifecycle, and fake-subprocess discovery probes.
 - `tests/stream-emitter.test.ts`: balanced `thinking_*`, `text_*`, and
   `toolcall_*` event emission.
-- `tests/transcript-sync.test.ts`: SHA-256 prefix fingerprinting, prompt delta
-  serialization, trailing tool-result matching, and Antigravity host context
-  extraction.
+- `tests/transcript-sync.test.ts`: SHA-256 prefix fingerprinting, tail-safe
+  prompt delta budgeting and UTF-8 middle clipping, tool-turn steering
+  continuation matching, trailing tool-result matching, and Antigravity host
+  context extraction.
 
 ## Non-destructive Pi smoke check
 

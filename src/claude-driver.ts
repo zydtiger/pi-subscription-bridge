@@ -31,7 +31,7 @@ import { type LiveDeltaSink, StreamBlockEmitter } from "./stream-emitter.ts";
 import {
 	buildTurnPromptDelta,
 	extractToolResultBlocks,
-	matchTrailingToolResults,
+	matchToolTurnContinuation,
 	SyncedPrefixTracker,
 } from "./transcript-sync.ts";
 
@@ -42,7 +42,44 @@ export const CLAUDE_API: Api = "claude-code-stream-json";
 export const CLAUDE_BASE_URL = "http://127.0.0.1/claude-code";
 
 const CLAUDE_DISCOVERY_TIMEOUT_MS = 15_000;
+const CLAUDE_STEER_STDIN_SETTLE_MS = 20;
 const CLAUDE_NATIVE_TOOLS = "WebSearch,WebFetch";
+
+function writeStdinAndSettle(
+	stdin: NodeJS.WritableStream,
+	payload: string,
+	settleMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (signal?.aborted) {
+		return Promise.reject(new Error("Request was aborted"));
+	}
+	return new Promise<void>((resolve, reject) => {
+		let done = false;
+		let timer: NodeJS.Timeout | null = null;
+		const finish = (err?: Error) => {
+			if (done) return;
+			done = true;
+			if (timer) clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			if (err) reject(err);
+			else resolve();
+		};
+		const onAbort = () => finish(new Error("Request was aborted"));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			stdin.write(payload, (err) => {
+				if (err) {
+					finish(err instanceof Error ? err : new Error(String(err)));
+					return;
+				}
+				timer = setTimeout(() => finish(), settleMs);
+			});
+		} catch (err) {
+			finish(err instanceof Error ? err : new Error(String(err)));
+		}
+	});
+}
 const CLAUDE_SUPPRESSED_CORE_TOOLS = new Set(["web_search", "web_fetch"]);
 const CLAUDE_EFFORT_SET = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
 
@@ -601,6 +638,27 @@ class ClaudeWarmSession {
 		this.proc.stdin.write(`${frame}\n`);
 	}
 
+	async sendSteeringPrompts(prompts: string[], signal?: AbortSignal): Promise<void> {
+		if (prompts.length === 0) return;
+		if (!this.proc || !this.proc.stdin.writable) {
+			throw new Error("Claude warm process stdin is not writable");
+		}
+		this.resetStepFlags();
+		this.lastStepUsage = null;
+		const payload = `${prompts
+			.map((text) =>
+				JSON.stringify({
+					type: "user",
+					message: {
+						role: "user",
+						content: text,
+					},
+				}),
+			)
+			.join("\n")}\n`;
+		await writeStdinAndSettle(this.proc.stdin, payload, CLAUDE_STEER_STDIN_SETTLE_MS, signal);
+	}
+
 	private resolveSuspendedCalls(reason: string): void {
 		const suspended = this.suspendedCalls.splice(0, this.suspendedCalls.length);
 		for (const call of suspended) {
@@ -672,9 +730,12 @@ class ClaudeWarmSession {
 }
 
 export class ClaudeSubDriver {
+	private readonly defaultClaudeBin: string;
 	private session: ClaudeWarmSession;
+	private ephemeralSessions = new Set<ClaudeWarmSession>();
 
 	constructor(defaultClaudeBin = "claude") {
+		this.defaultClaudeBin = defaultClaudeBin;
 		this.session = new ClaudeWarmSession(defaultClaudeBin);
 	}
 
@@ -692,6 +753,14 @@ export class ClaudeSubDriver {
 			model.reasoning === false && !hasEffortTiers && options?.reasoning === undefined
 				? undefined
 				: resolveClaudeEffort(options?.reasoning, model.thinkingLevelMap);
+		const isEphemeral =
+			options?.disableContinuation === true || options?.cacheRetention === "none";
+		const activeSession = isEphemeral
+			? new ClaudeWarmSession(this.defaultClaudeBin)
+			: this.session;
+		if (isEphemeral) {
+			this.ephemeralSessions.add(activeSession);
+		}
 
 		(async () => {
 			const output: AssistantMessage = {
@@ -717,7 +786,7 @@ export class ClaudeSubDriver {
 				if (options?.signal?.aborted) {
 					throw new Error("Request was aborted");
 				}
-				let bridge = await this.session.ensureStarted(
+				let bridge = await activeSession.ensureStarted(
 					model.id,
 					effort,
 					systemPrompt,
@@ -728,44 +797,39 @@ export class ClaudeSubDriver {
 				const nonSystem = transcript.messages.filter(
 					(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
 				);
-				const expectedIds = this.session.suspendedCalls.map((c) => c.callId);
-				const matchedResults = matchTrailingToolResults(transcript.messages, expectedIds);
+				const expectedIds = activeSession.suspendedCalls.map((c) => c.callId);
+				const isPrefixSynced = activeSession.syncedPrefix.isSynced(nonSystem);
+				const matchedContinuation =
+					activeSession.suspendedCalls.length > 0 && isPrefixSynced
+						? matchToolTurnContinuation(nonSystem, activeSession.syncedPrefix.count, expectedIds)
+						: null;
 
 				emitter.ensureStarted();
 
-				if (
-					matchedResults &&
-					this.session.suspendedCalls.length > 0 &&
-					this.session.syncedPrefix.isSynced(nonSystem)
-				) {
-					this.session.resetStepFlags();
-					this.session.attachDeltaSink(emitter);
-					const toResume = this.session.suspendedCalls.splice(
+				if (matchedContinuation) {
+					activeSession.resetStepFlags();
+					activeSession.attachDeltaSink(emitter);
+					if (matchedContinuation.steeringMessages.length > 0) {
+						await activeSession.sendSteeringPrompts(
+							matchedContinuation.steeringMessages,
+							options?.signal,
+						);
+					}
+					const toResume = activeSession.suspendedCalls.splice(
 						0,
-						this.session.suspendedCalls.length,
+						activeSession.suspendedCalls.length,
 					);
 					for (const call of toResume) {
-						const tr = matchedResults.get(call.callId)!;
+						const tr = matchedContinuation.toolResults.get(call.callId)!;
 						call.resolveHttp({
 							content: extractToolResultBlocks(tr),
 							isError: Boolean(tr.isError),
 						});
 					}
 				} else {
-					if (this.session.suspendedCalls.length > 0) {
-						await this.session.resetProcess();
-						bridge = await this.session.ensureStarted(
-							model.id,
-							effort,
-							systemPrompt,
-							tools,
-							options?.signal,
-						);
-					}
-
-					if (!this.session.syncedPrefix.isSynced(nonSystem)) {
-						await this.session.resetProcess();
-						bridge = await this.session.ensureStarted(
+					if (activeSession.suspendedCalls.length > 0 || !isPrefixSynced) {
+						await activeSession.resetProcess();
+						bridge = await activeSession.ensureStarted(
 							model.id,
 							effort,
 							systemPrompt,
@@ -776,25 +840,25 @@ export class ClaudeSubDriver {
 
 					const { prompt } = buildTurnPromptDelta(
 						transcript.messages,
-						this.session.syncedPrefix.count,
+						activeSession.syncedPrefix.count,
 					);
-					this.session.resetStepFlags();
-					this.session.attachDeltaSink(emitter);
-					this.session.sendUserPrompt(prompt);
+					activeSession.resetStepFlags();
+					activeSession.attachDeltaSink(emitter);
+					activeSession.sendUserPrompt(prompt);
 				}
 
 				const outcome = await bridge.waitForNextStep(options?.signal);
-				this.session.attachDeltaSink(null);
+				activeSession.attachDeltaSink(null);
 
 				if (outcome.kind === "error") {
 					throw new Error(outcome.message);
 				}
 
 				if (outcome.kind === "tool_calls") {
-					this.session.suspendedCalls = outcome.calls;
+					activeSession.suspendedCalls = outcome.calls;
 					emitter.emitToolCalls(outcome.calls);
 					output.stopReason = "toolUse";
-					this.session.syncedPrefix.recordTurn(nonSystem, output);
+					activeSession.syncedPrefix.recordTurn(nonSystem, output);
 					stream.push({ type: "done", reason: "toolUse", message: output });
 					stream.end();
 					return;
@@ -820,18 +884,23 @@ export class ClaudeSubDriver {
 
 				output.stopReason = outcome.stopReason ?? "stop";
 
-				this.session.syncedPrefix.recordTurn(nonSystem, output);
+				activeSession.syncedPrefix.recordTurn(nonSystem, output);
 
 				stream.push({ type: "done", reason: output.stopReason, message: output });
 				stream.end();
 			} catch (error) {
-				this.session.attachDeltaSink(null);
-				await this.session.resetProcess();
+				activeSession.attachDeltaSink(null);
+				await activeSession.resetProcess();
 				emitter.closeActiveBlock();
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				output.errorMessage = error instanceof Error ? error.message : String(error);
 				stream.push({ type: "error", reason: output.stopReason, error: output });
 				stream.end();
+			} finally {
+				if (isEphemeral) {
+					this.ephemeralSessions.delete(activeSession);
+					await activeSession.dispose();
+				}
 			}
 		})();
 
@@ -844,9 +913,15 @@ export class ClaudeSubDriver {
 
 	disposeSync(): void {
 		this.session.disposeSync();
+		for (const ep of this.ephemeralSessions) {
+			ep.disposeSync();
+		}
+		this.ephemeralSessions.clear();
 	}
 
 	async dispose(): Promise<void> {
-		await this.session.dispose();
+		const ephemerals = Array.from(this.ephemeralSessions);
+		this.ephemeralSessions.clear();
+		await Promise.allSettled([this.session.dispose(), ...ephemerals.map((ep) => ep.dispose())]);
 	}
 }

@@ -66,11 +66,22 @@ Incoming `session/request_permission` callbacks from `agy` are decided strictly:
   MCP servers). Returns a reject/deny option if offered, or `{ outcome: "cancelled" }`
   when only allow options exist (never falls back to an allow option).
 
-### Streaming and usage
+### Streaming, mid-turn steering, and usage
 
 - `session/update` notifications with `agent_thought_chunk` and
   `agent_message_chunk` feed thinking and text deltas, and `usage_update`
   records the latest positive single-step context occupancy (`used`).
+- `agy acp` truncates individual `session/prompt` (`USER_INPUT`) payloads
+  head-only around ~191.6 KB; `buildTurnPromptDelta` and `AgySubDriver` cap
+  outbound prompt payloads at `DEFAULT_MAX_PROMPT_BYTES` (160 KB) with
+  tail-preserving budgeting so trailing user instructions are never clipped.
+- When the user queues mid-turn steering while MCP `tools/call` HTTP requests
+  are suspended, `AgyAcpWarmSession.steerPromptTurn` sends a new
+  `session/prompt` before releasing the held HTTP tool responses. `agy acp`
+  retires the previous `session/prompt` RPC immediately and folds the new
+  `USER_INPUT` step right after the tool results; `promptTurnSeq` ignores the
+  superseded RPC completion so only the active `session/prompt` delivers
+  `turn_done`.
 - `session/prompt` resolution delivers `turn_done`. ACP's `outputTokens`
   already includes `thoughtTokens`, so `output` uses `usage.outputTokens`
   directly without adding `thoughtTokens`. Because `session/prompt` returns
@@ -116,9 +127,14 @@ and normalizes `response.response.models` via `normalizeClaudeCatalog`:
   For non-reasoning models without effort tiers and no explicit `reasoning`
   option, `ClaudeSubDriver` omits `--effort`.
 
-### Output parsing and deduplication
+### Output parsing, mid-turn steering, and deduplication
 
 - Prompts are written as `{"type":"user","message":{"role":"user","content":...}}\n`.
+  When mid-turn steering `user` messages arrive while MCP `tools/call` HTTP
+  requests are suspended, `ClaudeWarmSession.sendSteeringPrompts` writes and
+  flushes those `user` frames to `stdin` before resolving the held HTTP tool
+  responses so Claude Code folds them into the running turn between tool rounds
+  without respawning.
 - `stream_event` frames (`message_start`, `content_block_delta` with
   `thinking_delta`/`text_delta`) drive real-time streaming and set per-message
   `sawPartialThinkingInStep` / `sawPartialTextInStep` flags.

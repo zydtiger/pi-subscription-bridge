@@ -63,10 +63,13 @@ The bridge turns those two models into a coroutine pair:
    `StreamBlockEmitter`, records the synced prefix (`syncedPrefix.recordTurn`),
    and ends the stream with `stopReason: "toolUse"`.
 4. Pi runs its own tools and calls `streamSimple` again with trailing
-   `toolResult` messages.
-5. `matchTrailingToolResults` matches every suspended `callId` regardless of
-   result ordering. On a full match and a still-synced prefix
-   (`syncedPrefix.isSynced(nonSystem)`), the driver resolves each held HTTP
+   `toolResult` messages (optionally followed by one or more mid-turn steering
+   `user` messages queued while the tools ran).
+5. `matchToolTurnContinuation` matches every suspended `callId` at
+   `syncedPrefix.count` regardless of result ordering, plus any trailing
+   steering `user` messages. On a full match and a still-synced prefix
+   (`syncedPrefix.isSynced(nonSystem)`), the driver forwards any steering
+   prompts into the active warm CLI turn first, then resolves each held HTTP
    response with the tool output and calls `bridge.waitForNextStep(signal)`
    again; if the prefix diverged (for example, after mid-turn split-turn
    compaction), the driver resets the warm subprocess and replays the compacted
@@ -77,15 +80,34 @@ The bridge turns those two models into a coroutine pair:
 ## Warm-session invariants and transcript sync
 
 Reusing a warm subprocess avoids cold-start latency and preserves provider-side
-KV cache across turns. A driver resets (`resetProcess()`) and respawns whenever
-any invariant breaks:
+KV cache across turns (including mid-turn user steering). A driver resets
+(`resetProcess()`) and respawns whenever any invariant breaks:
 
 - Active tool catalog signature changes (name, description, or schema).
 - Host context (`agy`) or system prompt, model, or effort (`claude`) changes.
-- Trailing `toolResult` messages do not match pending `suspendedCalls`.
+- Post-tool messages at `syncedPrefix.count` do not start with the exact
+  `toolResult` batch for pending `suspendedCalls` followed only by optional
+  steering `user` messages.
 - `SyncedPrefixTracker.isSynced(nonSystem)` detects a modified or truncated
   prefix (user edit, rewind, compaction, or provider switch).
 - Any abort signal, process exit, stdin error, or protocol error occurs.
+
+One-off side requests (`options.disableContinuation === true` or
+`options.cacheRetention === "none"`, used by Pi's compaction, turn-prefix, and
+branch summarizers) run in a short-lived ephemeral session that is disposed in
+`finally`, leaving the primary warm subprocess, KV cache, and any suspended tool
+calls untouched.
+
+When a cold start or reset replays prior history through `buildTurnPromptDelta`,
+Pi `<summary>` checkpoints (`compactionSummary` / `branchSummary`) stay inside
+`<core_context_sync>` with a 32 KB compact floor, all trailing unanswered `user`
+messages are emitted outside `<core_context_sync>` as the live prompt, and the
+serialized prompt is bounded to `DEFAULT_MAX_PROMPT_BYTES` (160 KB, UTF-8
+codepoint-safe) with tail-first recency budgeting: older large tool arguments
+and tool outputs are compacted first, earliest entries are omitted with an
+explicit count only if compacted history still exceeds the budget, and the most
+recent entries plus the trailing prompt are preserved verbatim so head-only CLI
+input limits never cut off the live request.
 
 ### Finalized-message tolerance
 

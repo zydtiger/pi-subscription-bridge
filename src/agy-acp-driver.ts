@@ -32,9 +32,11 @@ import {
 import { type LiveDeltaSink, StreamBlockEmitter } from "./stream-emitter.ts";
 import {
 	buildTurnPromptDelta,
+	clipMiddleUtf8,
+	DEFAULT_MAX_PROMPT_BYTES,
 	extractAgyHostContext,
 	extractToolResultBlocks,
-	matchTrailingToolResults,
+	matchToolTurnContinuation,
 	SyncedPrefixTracker,
 } from "./transcript-sync.ts";
 
@@ -45,6 +47,35 @@ interface PendingRpc {
 
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 const DISCOVERY_TIMEOUT_MS = 15_000;
+const STEER_HANDOFF_TIMEOUT_MS = 200;
+
+function waitForPromptHandoff(
+	settled: Promise<void>,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (signal?.aborted) {
+		return Promise.reject(new Error("Request was aborted"));
+	}
+	return new Promise<void>((resolve, reject) => {
+		let done = false;
+		const finish = (err?: Error) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			if (err) reject(err);
+			else resolve();
+		};
+		const onAbort = () => finish(new Error("Request was aborted"));
+		const timer = setTimeout(() => finish(), timeoutMs);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		settled.then(
+			() => finish(),
+			() => finish(),
+		);
+	});
+}
 
 export const AGY_PROVIDER_ID = "antigravity";
 export const AGY_API: Api = "antigravity-acp";
@@ -381,6 +412,8 @@ class AgyAcpWarmSession {
 	private deltaSink: LiveDeltaSink | null = null;
 	private bufferedDeltas: Array<{ kind: "thinking" | "text"; delta: string }> = [];
 	private lastContextUsed: number | null = null;
+	private promptTurnSeq = 0;
+	private activePromptSettled: Promise<void> = Promise.resolve();
 
 	private readonly defaultAgyBin: string;
 
@@ -742,17 +775,23 @@ class AgyAcpWarmSession {
 		this.bufferedDeltas = [];
 	}
 
-	startPromptTurn(promptText: string): void {
-		this.clearDeltaBuffer();
-		this.lastContextUsed = null;
+	private dispatchPromptRpc(promptText: string): Promise<void> {
 		const gen = this.sessionGeneration;
+		const seq = ++this.promptTurnSeq;
+		const prevSettled = this.activePromptSettled;
+
+		let markSettled = () => {};
+		this.activePromptSettled = new Promise<void>((resolve) => {
+			markSettled = resolve;
+		});
 
 		this.sendRpc("session/prompt", {
 			sessionId: this.sessionId,
 			prompt: [{ type: "text", text: promptText }],
 		})
 			.then((res) => {
-				if (this.sessionGeneration !== gen) return;
+				markSettled();
+				if (this.sessionGeneration !== gen || this.promptTurnSeq !== seq) return;
 				const u = res?.usage ?? {};
 				const promptUsage = {
 					input: toNonNegativeFinite(u.inputTokens),
@@ -788,12 +827,28 @@ class AgyAcpWarmSession {
 				});
 			})
 			.catch((err) => {
-				if (this.sessionGeneration !== gen) return;
+				markSettled();
+				if (this.sessionGeneration !== gen || this.promptTurnSeq !== seq) return;
 				this.bridge.deliverOutcome({
 					kind: "error",
 					message: err instanceof Error ? err.message : String(err),
 				});
 			});
+
+		return prevSettled;
+	}
+
+	startPromptTurn(promptText: string): void {
+		this.clearDeltaBuffer();
+		this.lastContextUsed = null;
+		void this.dispatchPromptRpc(promptText);
+	}
+
+	async steerPromptTurn(promptText: string, signal?: AbortSignal): Promise<void> {
+		this.clearDeltaBuffer();
+		this.lastContextUsed = null;
+		const prevSettled = this.dispatchPromptRpc(promptText);
+		await waitForPromptHandoff(prevSettled, STEER_HANDOFF_TIMEOUT_MS, signal);
 	}
 
 	private resolveSuspendedCalls(reason: string): void {
@@ -839,6 +894,8 @@ class AgyAcpWarmSession {
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
 		this.lastContextUsed = null;
+		this.promptTurnSeq += 1;
+		this.activePromptSettled = Promise.resolve();
 		this.clearDeltaBuffer();
 
 		if (this.proc) {
@@ -874,6 +931,8 @@ class AgyAcpWarmSession {
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
 		this.lastContextUsed = null;
+		this.promptTurnSeq += 1;
+		this.activePromptSettled = Promise.resolve();
 		this.clearDeltaBuffer();
 
 		if (this.proc) {
@@ -898,9 +957,12 @@ class AgyAcpWarmSession {
 }
 
 export class AgySubDriver {
+	private readonly defaultAgyBin: string;
 	private session: AgyAcpWarmSession;
+	private ephemeralSessions = new Set<AgyAcpWarmSession>();
 
 	constructor(defaultAgyBin = "agy") {
+		this.defaultAgyBin = defaultAgyBin;
 		this.session = new AgyAcpWarmSession(defaultAgyBin);
 	}
 
@@ -918,6 +980,14 @@ export class AgySubDriver {
 			options?.reasoning,
 			model.thinkingLevelMap,
 		);
+		const isEphemeral =
+			options?.disableContinuation === true || options?.cacheRetention === "none";
+		const activeSession = isEphemeral
+			? new AgyAcpWarmSession(this.defaultAgyBin)
+			: this.session;
+		if (isEphemeral) {
+			this.ephemeralSessions.add(activeSession);
+		}
 
 		(async () => {
 			const output: AssistantMessage = {
@@ -943,7 +1013,7 @@ export class AgySubDriver {
 				if (options?.signal?.aborted) {
 					throw new Error("Request was aborted");
 				}
-				let bridge = await this.session.ensureSession(
+				let bridge = await activeSession.ensureSession(
 					targetAgyModelId,
 					hostContext,
 					tools,
@@ -953,43 +1023,41 @@ export class AgySubDriver {
 				const nonSystem = transcript.messages.filter(
 					(m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
 				);
-				const expectedIds = this.session.suspendedCalls.map((c) => c.callId);
-				const matchedResults = matchTrailingToolResults(transcript.messages, expectedIds);
+				const expectedIds = activeSession.suspendedCalls.map((c) => c.callId);
+				const isPrefixSynced = activeSession.syncedPrefix.isSynced(nonSystem);
+				const matchedContinuation =
+					activeSession.suspendedCalls.length > 0 && isPrefixSynced
+						? matchToolTurnContinuation(nonSystem, activeSession.syncedPrefix.count, expectedIds)
+						: null;
 
 				emitter.ensureStarted();
 
-				if (
-					matchedResults &&
-					this.session.suspendedCalls.length > 0 &&
-					this.session.syncedPrefix.isSynced(nonSystem)
-				) {
-					this.session.clearDeltaBuffer();
-					this.session.attachDeltaSink(emitter);
-					const toResume = this.session.suspendedCalls.splice(
+				if (matchedContinuation) {
+					activeSession.clearDeltaBuffer();
+					activeSession.attachDeltaSink(emitter);
+					if (matchedContinuation.steeringPrompt) {
+						const boundedSteer = clipMiddleUtf8(
+							matchedContinuation.steeringPrompt,
+							DEFAULT_MAX_PROMPT_BYTES,
+							0.3,
+						);
+						await activeSession.steerPromptTurn(boundedSteer, options?.signal);
+					}
+					const toResume = activeSession.suspendedCalls.splice(
 						0,
-						this.session.suspendedCalls.length,
+						activeSession.suspendedCalls.length,
 					);
 					for (const call of toResume) {
-						const tr = matchedResults.get(call.callId)!;
+						const tr = matchedContinuation.toolResults.get(call.callId)!;
 						call.resolveHttp({
 							content: extractToolResultBlocks(tr),
 							isError: Boolean(tr.isError),
 						});
 					}
 				} else {
-					if (this.session.suspendedCalls.length > 0) {
-						await this.session.resetProcess();
-						bridge = await this.session.ensureSession(
-							targetAgyModelId,
-							hostContext,
-							tools,
-							options?.signal,
-						);
-					}
-
-					if (!this.session.syncedPrefix.isSynced(nonSystem)) {
-						await this.session.resetProcess();
-						bridge = await this.session.ensureSession(
+					if (activeSession.suspendedCalls.length > 0 || !isPrefixSynced) {
+						await activeSession.resetProcess();
+						bridge = await activeSession.ensureSession(
 							targetAgyModelId,
 							hostContext,
 							tools,
@@ -999,25 +1067,25 @@ export class AgySubDriver {
 
 					const { prompt } = buildTurnPromptDelta(
 						transcript.messages,
-						this.session.syncedPrefix.count,
+						activeSession.syncedPrefix.count,
 					);
-					this.session.clearDeltaBuffer();
-					this.session.attachDeltaSink(emitter);
-					this.session.startPromptTurn(prompt);
+					activeSession.clearDeltaBuffer();
+					activeSession.attachDeltaSink(emitter);
+					activeSession.startPromptTurn(prompt);
 				}
 
 				const outcome = await bridge.waitForNextStep(options?.signal);
-				this.session.attachDeltaSink(null);
+				activeSession.attachDeltaSink(null);
 
 				if (outcome.kind === "error") {
 					throw new Error(outcome.message);
 				}
 
 				if (outcome.kind === "tool_calls") {
-					this.session.suspendedCalls = outcome.calls;
+					activeSession.suspendedCalls = outcome.calls;
 					emitter.emitToolCalls(outcome.calls);
 					output.stopReason = "toolUse";
-					this.session.syncedPrefix.recordTurn(nonSystem, output);
+					activeSession.syncedPrefix.recordTurn(nonSystem, output);
 					stream.push({ type: "done", reason: "toolUse", message: output });
 					stream.end();
 					return;
@@ -1043,18 +1111,23 @@ export class AgySubDriver {
 
 				output.stopReason = outcome.stopReason ?? "stop";
 
-				this.session.syncedPrefix.recordTurn(nonSystem, output);
+				activeSession.syncedPrefix.recordTurn(nonSystem, output);
 
 				stream.push({ type: "done", reason: output.stopReason, message: output });
 				stream.end();
 			} catch (error) {
-				this.session.attachDeltaSink(null);
-				await this.session.resetProcess();
+				activeSession.attachDeltaSink(null);
+				await activeSession.resetProcess();
 				emitter.closeActiveBlock();
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				output.errorMessage = error instanceof Error ? error.message : String(error);
 				stream.push({ type: "error", reason: output.stopReason, error: output });
 				stream.end();
+			} finally {
+				if (isEphemeral) {
+					this.ephemeralSessions.delete(activeSession);
+					await activeSession.dispose();
+				}
 			}
 		})();
 
@@ -1067,9 +1140,15 @@ export class AgySubDriver {
 
 	disposeSync(): void {
 		this.session.disposeSync();
+		for (const ep of this.ephemeralSessions) {
+			ep.disposeSync();
+		}
+		this.ephemeralSessions.clear();
 	}
 
 	async dispose(): Promise<void> {
-		await this.session.dispose();
+		const ephemerals = Array.from(this.ephemeralSessions);
+		this.ephemeralSessions.clear();
+		await Promise.allSettled([this.session.dispose(), ...ephemerals.map((ep) => ep.dispose())]);
 	}
 }
