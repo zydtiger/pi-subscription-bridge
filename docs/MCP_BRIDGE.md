@@ -36,11 +36,14 @@ and validates every incoming request before reading its body:
 Parallel tool calls arrive as separate HTTP requests within a few milliseconds.
 `CoroutineMcpBridge` coalesces them into one Pi `toolUse` turn:
 
-- **Immediate flush**: when a driver knows the exact batch size (Claude reports
-  it via `setExpectedToolBatchSize(count)`), the bridge flushes as soon as
-  `queuedCalls.length >= expectedBatchSize`.
+- **Immediate flush**: when `coalesceMs <= 0` (Antigravity uses `0ms` because
+  `agy acp` dispatches MCP `tools/call` strictly sequentially), or when a driver
+  knows the exact batch size (Claude reports it via
+  `setExpectedToolBatchSize(count)` and flushes as soon as
+  `queuedCalls.length >= expectedBatchSize`), the bridge flushes immediately
+  without waiting on a timer.
 - **Timer fallback**: otherwise a short coalesce timer (`coalesceMs`, default
-  75ms for Antigravity and 40ms for Claude) flushes the batch.
+  `75ms`; `40ms` for Claude) flushes the batch.
 - **FIFO delivery**: if `turn_done` arrives while tool calls are still queued
   and no waiter is attached, `deliverOutcome` flushes the tool calls into
   `outcomeQueue` before pushing `turn_done` so calls are never dropped or

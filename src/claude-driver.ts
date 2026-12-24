@@ -92,6 +92,26 @@ function toNonNegativeFinite(value: unknown): number {
 	return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+interface StepUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+function applyUsageToOutput(
+	output: AssistantMessage,
+	model: Model<Api>,
+	usage: StepUsage,
+): void {
+	output.usage.input = usage.input;
+	output.usage.output = usage.output;
+	output.usage.cacheRead = usage.cacheRead;
+	output.usage.cacheWrite = usage.cacheWrite;
+	output.usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	calculateCost(model, output.usage);
+}
+
 function isCoreMcpToolUseName(name: unknown): boolean {
 	return typeof name === "string" && name.startsWith("mcp__core__");
 }
@@ -283,6 +303,10 @@ export async function discoverClaudeModels(
 
 class ClaudeWarmSession {
 	private proc: ChildProcessWithoutNullStreams | null = null;
+	// Claude emits parallel `mcp__core__*` `tool_use` blocks in `assistant` frames
+	// and calls `setExpectedToolBatchSize(count)` for immediate 0ms flush once all
+	// HTTP requests arrive; 40ms is only a fallback window if a `tools/call` lands
+	// before the batch count is finalized.
 	private bridge = new CoroutineMcpBridge({ coalesceMs: 40 });
 	private sessionGeneration = 0;
 	private activeModelId = "";
@@ -300,12 +324,8 @@ class ClaudeWarmSession {
 	private currentAssistantMessageId = "";
 	private seenToolUseIds = new Set<string>();
 	private anonymousToolUseCount = 0;
-	private lastStepUsage: {
-		input: number;
-		output: number;
-		cacheRead: number;
-		cacheWrite: number;
-	} | null = null;
+	private lastStepUsage: StepUsage | null = null;
+	private pendingStepUsage: StepUsage | null = null;
 
 	private readonly defaultClaudeBin: string;
 
@@ -530,6 +550,7 @@ class ClaudeWarmSession {
 					stepUsage.input + stepUsage.output + stepUsage.cacheRead + stepUsage.cacheWrite > 0
 				) {
 					this.lastStepUsage = stepUsage;
+					this.pendingStepUsage = stepUsage;
 				}
 			}
 			if (typeof msg.id === "string" && msg.id && msg.id !== this.currentAssistantMessageId) {
@@ -582,6 +603,7 @@ class ClaudeWarmSession {
 			// non-zero `assistant` step usage so Pi tracks current context occupancy.
 			const stepUsage = this.lastStepUsage;
 			this.lastStepUsage = null;
+			this.pendingStepUsage = null;
 			const usage = stepUsage
 				? stepUsage
 				: evt.usage
@@ -622,12 +644,19 @@ class ClaudeWarmSession {
 		this.anonymousToolUseCount = 0;
 	}
 
+	consumePendingStepUsage(): StepUsage | null {
+		const usage = this.pendingStepUsage;
+		this.pendingStepUsage = null;
+		return usage;
+	}
+
 	sendUserPrompt(text: string): void {
 		if (!this.proc || !this.proc.stdin.writable) {
 			throw new Error("Claude warm process stdin is not writable");
 		}
 		this.resetStepFlags();
 		this.lastStepUsage = null;
+		this.pendingStepUsage = null;
 		const frame = JSON.stringify({
 			type: "user",
 			message: {
@@ -645,6 +674,7 @@ class ClaudeWarmSession {
 		}
 		this.resetStepFlags();
 		this.lastStepUsage = null;
+		this.pendingStepUsage = null;
 		const payload = `${prompts
 			.map((text) =>
 				JSON.stringify({
@@ -680,6 +710,7 @@ class ClaudeWarmSession {
 		this.syncedPrefix.reset();
 		this.resetStepFlags();
 		this.lastStepUsage = null;
+		this.pendingStepUsage = null;
 		if (this.proc) {
 			const p = this.proc;
 			this.proc = null;
@@ -710,6 +741,7 @@ class ClaudeWarmSession {
 		this.syncedPrefix.reset();
 		this.resetStepFlags();
 		this.lastStepUsage = null;
+		this.pendingStepUsage = null;
 		if (this.proc) {
 			const p = this.proc;
 			this.proc = null;
@@ -857,6 +889,10 @@ export class ClaudeSubDriver {
 				if (outcome.kind === "tool_calls") {
 					activeSession.suspendedCalls = outcome.calls;
 					emitter.emitToolCalls(outcome.calls);
+					const stepUsage = activeSession.consumePendingStepUsage();
+					if (stepUsage) {
+						applyUsageToOutput(output, model, stepUsage);
+					}
 					output.stopReason = "toolUse";
 					activeSession.syncedPrefix.recordTurn(nonSystem, output);
 					stream.push({ type: "done", reason: "toolUse", message: output });
@@ -870,16 +906,7 @@ export class ClaudeSubDriver {
 				emitter.closeActiveBlock();
 
 				if (outcome.usage) {
-					output.usage.input = outcome.usage.input;
-					output.usage.output = outcome.usage.output;
-					output.usage.cacheRead = outcome.usage.cacheRead;
-					output.usage.cacheWrite = outcome.usage.cacheWrite;
-					output.usage.totalTokens =
-						outcome.usage.input +
-						outcome.usage.output +
-						outcome.usage.cacheRead +
-						outcome.usage.cacheWrite;
-					calculateCost(model, output.usage);
+					applyUsageToOutput(output, model, outcome.usage);
 				}
 
 				output.stopReason = outcome.stopReason ?? "stop";

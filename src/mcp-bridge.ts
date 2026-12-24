@@ -78,6 +78,12 @@ export class CoroutineMcpBridge {
 	private stepWaiter: ((outcome: StepOutcome) => void) | null = null;
 	private outcomeQueue: StepOutcome[] = [];
 
+	/**
+	 * Short window (ms) to merge separate loopback HTTP `tools/call` requests from
+	 * one parallel LLM step into a single Pi `toolUse` turn when the batch size is
+	 * not yet known via `setExpectedToolBatchSize`. Set to `0` to flush every call
+	 * immediately for clients that dispatch MCP tools strictly sequentially.
+	 */
 	public readonly coalesceMs: number;
 
 	constructor(options?: { coalesceMs?: number }) {
@@ -277,6 +283,15 @@ export class CoroutineMcpBridge {
 		if (this.queuedCalls.length === 0) return;
 
 		if (this.expectedBatchSize !== null && this.queuedCalls.length >= this.expectedBatchSize) {
+			if (this.coalesceTimer) {
+				clearTimeout(this.coalesceTimer);
+				this.coalesceTimer = null;
+			}
+			this.flushQueuedCalls();
+			return;
+		}
+
+		if (this.coalesceMs <= 0) {
 			if (this.coalesceTimer) {
 				clearTimeout(this.coalesceTimer);
 				this.coalesceTimer = null;

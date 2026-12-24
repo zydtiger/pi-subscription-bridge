@@ -71,6 +71,13 @@ Incoming `session/request_permission` callbacks from `agy` are decided strictly:
 - `session/update` notifications with `agent_thought_chunk` and
   `agent_message_chunk` feed thinking and text deltas, and `usage_update`
   records the latest positive single-step context occupancy (`used`).
+- Because `agy acp` dispatches `call_mcp_tool` strictly sequentially (waiting
+  for each MCP HTTP response before starting the next call), `AgyAcpWarmSession`
+  configures `CoroutineMcpBridge` with `coalesceMs: 0` to flush every tool call
+  immediately without timer overhead.
+- Intermediate `toolUse` turns consume the latest unreported `usage_update.used`
+  once per planner step so Pi tracks real context occupancy mid-turn without
+  double-counting across multiple sequential tool calls from the same step.
 - `agy acp` truncates individual `session/prompt` (`USER_INPUT`) payloads
   head-only around ~191.6 KB; `buildTurnPromptDelta` and `AgySubDriver` cap
   outbound prompt payloads at `DEFAULT_MAX_PROMPT_BYTES` (160 KB) with
@@ -146,8 +153,10 @@ and normalizes `response.response.models` via `normalizeClaudeCatalog`:
   count is passed to `bridge.setExpectedToolBatchSize(totalToolUses)` for
   immediate batch flush.
 - `result` frames deliver `turn_done` (or `error` when `is_error` is true).
-  Because `result.usage` is turn-cumulative across tool steps, `turn_done`
-  prefers the latest non-zero top-level (`parent_tool_use_id == null`)
-  per-step `assistant.message.usage` so Pi tracks single-step context
-  occupancy without sub-call contamination, falling back to `result.usage`
-  only when no top-level `assistant` usage was emitted.
+  Because `result.usage` is turn-cumulative across tool steps, both intermediate
+  `toolUse` turns (consuming each top-level `assistant.message.usage` once per
+  step) and `turn_done` prefer the latest non-zero top-level
+  (`parent_tool_use_id == null`) per-step `assistant.message.usage` so Pi tracks
+  single-step context occupancy throughout long multi-tool turns without
+  sub-call contamination, falling back to `result.usage` on `turn_done` only
+  when no top-level `assistant` usage was emitted.

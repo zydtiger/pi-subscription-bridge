@@ -96,6 +96,26 @@ function toNonNegativeFinite(value: unknown): number {
 	return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+interface StepUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+function applyUsageToOutput(
+	output: AssistantMessage,
+	model: Model<Api>,
+	usage: StepUsage,
+): void {
+	output.usage.input = usage.input;
+	output.usage.output = usage.output;
+	output.usage.cacheRead = usage.cacheRead;
+	output.usage.cacheWrite = usage.cacheWrite;
+	output.usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	calculateCost(model, output.usage);
+}
+
 function computeToolsSignature(tools: Tool[]): string {
 	return JSON.stringify(
 		tools.map((t) => ({
@@ -394,7 +414,10 @@ export async function discoverAgyModels(
 
 class AgyAcpWarmSession {
 	private proc: ChildProcessWithoutNullStreams | null = null;
-	private bridge = new CoroutineMcpBridge({ coalesceMs: 75 });
+	// Antigravity ACP dispatches `call_mcp_tool` strictly sequentially (waiting
+	// for each HTTP response before requesting permission for the next call), so
+	// flush immediately instead of paying a dead coalesce timer on every call.
+	private bridge = new CoroutineMcpBridge({ coalesceMs: 0 });
 	private sessionGeneration = 0;
 	private sandboxDir: string | null = null;
 	private sessionId = "";
@@ -412,6 +435,7 @@ class AgyAcpWarmSession {
 	private deltaSink: LiveDeltaSink | null = null;
 	private bufferedDeltas: Array<{ kind: "thinking" | "text"; delta: string }> = [];
 	private lastContextUsed: number | null = null;
+	private pendingStepContextUsed: number | null = null;
 	private promptTurnSeq = 0;
 	private activePromptSettled: Promise<void> = Promise.resolve();
 
@@ -721,6 +745,7 @@ class AgyAcpWarmSession {
 					const used = Number(upd?.used);
 					if (Number.isFinite(used) && used > 0) {
 						this.lastContextUsed = used;
+						this.pendingStepContextUsed = used;
 					}
 				}
 			}
@@ -775,6 +800,13 @@ class AgyAcpWarmSession {
 		this.bufferedDeltas = [];
 	}
 
+	consumePendingStepUsage(): StepUsage | null {
+		const used = this.pendingStepContextUsed;
+		this.pendingStepContextUsed = null;
+		if (used === null) return null;
+		return { input: used, output: 0, cacheRead: 0, cacheWrite: 0 };
+	}
+
 	private dispatchPromptRpc(promptText: string): Promise<void> {
 		const gen = this.sessionGeneration;
 		const seq = ++this.promptTurnSeq;
@@ -811,6 +843,7 @@ class AgyAcpWarmSession {
 				// `usage_update` is absent), and use `lastContextUsed` on multi-step turns.
 				const lastUsed = this.lastContextUsed;
 				this.lastContextUsed = null;
+				this.pendingStepContextUsed = null;
 				const usage =
 					lastUsed !== null && (promptTotal === 0 || promptTotal > lastUsed)
 						? {
@@ -841,12 +874,14 @@ class AgyAcpWarmSession {
 	startPromptTurn(promptText: string): void {
 		this.clearDeltaBuffer();
 		this.lastContextUsed = null;
+		this.pendingStepContextUsed = null;
 		void this.dispatchPromptRpc(promptText);
 	}
 
 	async steerPromptTurn(promptText: string, signal?: AbortSignal): Promise<void> {
 		this.clearDeltaBuffer();
 		this.lastContextUsed = null;
+		this.pendingStepContextUsed = null;
 		const prevSettled = this.dispatchPromptRpc(promptText);
 		await waitForPromptHandoff(prevSettled, STEER_HANDOFF_TIMEOUT_MS, signal);
 	}
@@ -894,6 +929,7 @@ class AgyAcpWarmSession {
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
 		this.lastContextUsed = null;
+		this.pendingStepContextUsed = null;
 		this.promptTurnSeq += 1;
 		this.activePromptSettled = Promise.resolve();
 		this.clearDeltaBuffer();
@@ -931,6 +967,7 @@ class AgyAcpWarmSession {
 		this.activeToolsSignature = "";
 		this.syncedPrefix.reset();
 		this.lastContextUsed = null;
+		this.pendingStepContextUsed = null;
 		this.promptTurnSeq += 1;
 		this.activePromptSettled = Promise.resolve();
 		this.clearDeltaBuffer();
@@ -1084,6 +1121,10 @@ export class AgySubDriver {
 				if (outcome.kind === "tool_calls") {
 					activeSession.suspendedCalls = outcome.calls;
 					emitter.emitToolCalls(outcome.calls);
+					const stepUsage = activeSession.consumePendingStepUsage();
+					if (stepUsage) {
+						applyUsageToOutput(output, model, stepUsage);
+					}
 					output.stopReason = "toolUse";
 					activeSession.syncedPrefix.recordTurn(nonSystem, output);
 					stream.push({ type: "done", reason: "toolUse", message: output });
@@ -1097,16 +1138,7 @@ export class AgySubDriver {
 				emitter.closeActiveBlock();
 
 				if (outcome.usage) {
-					output.usage.input = outcome.usage.input;
-					output.usage.output = outcome.usage.output;
-					output.usage.cacheRead = outcome.usage.cacheRead;
-					output.usage.cacheWrite = outcome.usage.cacheWrite;
-					output.usage.totalTokens =
-						outcome.usage.input +
-						outcome.usage.output +
-						outcome.usage.cacheRead +
-						outcome.usage.cacheWrite;
-					calculateCost(model, output.usage);
+					applyUsageToOutput(output, model, outcome.usage);
 				}
 
 				output.stopReason = outcome.stopReason ?? "stop";

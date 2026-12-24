@@ -156,6 +156,44 @@ describe("CoroutineMcpBridge", () => {
 		}
 	});
 
+	it("flushes immediately without timer delay when coalesceMs is 0", async () => {
+		const bridge = new CoroutineMcpBridge({ coalesceMs: 0 });
+		try {
+			const url = await bridge.start();
+			const path = new URL(url).pathname;
+
+			for (let i = 1; i <= 3; i++) {
+				const stepPromise = bridge.waitForNextStep();
+				const startedAt = Date.now();
+				const callReq = httpPost(
+					bridge.port,
+					path,
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: 100 + i,
+						method: "tools/call",
+						params: { name: "read", arguments: { path: `f${i}.ts` } },
+					}),
+				);
+				const outcome = await stepPromise;
+				const elapsedMs = Date.now() - startedAt;
+				assert.ok(elapsedMs < 50, `Expected immediate flush for call #${i}, took ${elapsedMs}ms`);
+				assert.equal(outcome.kind, "tool_calls");
+				assert.equal(outcome.calls.length, 1);
+				assert.equal(outcome.calls[0]!.arguments.path, `f${i}.ts`);
+				outcome.calls[0]!.resolveHttp({
+					content: [{ type: "text", text: `ok:${i}` }],
+					isError: false,
+				});
+				const res = await callReq;
+				assert.equal(res.status, 200);
+				assert.equal(JSON.parse(res.body).result.content[0].text, `ok:${i}`);
+			}
+		} finally {
+			await bridge.close();
+		}
+	});
+
 	it("coalesces tool calls and flushes immediately when expectedBatchSize is reached", async () => {
 		const bridge = new CoroutineMcpBridge({ coalesceMs: 500 });
 		try {
